@@ -129,6 +129,17 @@ class ProjectTask(models.Model):
     ], default='0', string="Priority", tracking=True)
     timesheet_total = fields.Float(string='Timesheets', compute='_compute_timesheet_total')
     recurrence_time = fields.Float(string="Recurring Time", tracking=True)
+    repeat_type = fields.Selection(
+        selection_add=[('after', 'After')],
+        ondelete={'after': 'set default'},
+    )
+    repeat_number = fields.Integer(
+        string='Number of Repetitions',
+        default=1,
+        compute='_compute_repeat',
+        compute_sudo=True,
+        readonly=False,
+    )
     days_open = fields.Integer(string="Days Open", compute="_compute_days_open", search="_search_days_open")
     state = fields.Selection(
         selection_add=[
@@ -307,7 +318,24 @@ class ProjectTask(models.Model):
                     task.parent_id.sudo().write({
                         'user_ids': [(4, user.id) for user in new_users]
                     })
+        if not self.env.context.get('skip_recurrence_schedule'):
+            for task in tasks:
+                if task.recurring_task and task.recurrence_id and not task.parent_id:
+                    tz_name = self.env.user.tz or self.env.context.get('tz')
+                    if tz_name and not task.recurrence_id.recurrence_tz:
+                        task.recurrence_id.sudo().recurrence_tz = tz_name
+                    task.recurrence_id.sudo()._schedule_next_occurrence(task)
         return tasks
+
+    @api.model
+    def _get_recurrence_fields(self):
+        return super()._get_recurrence_fields() + ['repeat_number']
+
+    def _inverse_state(self):
+        # Do NOT create next recurrence when marking a task as Done.
+        # Recurring tasks are generated automatically on schedule via cron,
+        # whether the existing task is completed or not.
+        return
 
     @api.model
     def _read_group_stage_ids(self, *args, **kwargs):
@@ -436,6 +464,25 @@ class ProjectTask(models.Model):
                         task.parent_id.sudo().write({
                             'user_ids': [(4, user.id) for user in new_users]
                         })
+
+        recurrence_trigger_fields = {
+            'recurring_task', 'repeat_interval', 'repeat_unit', 'repeat_type',
+            'repeat_until', 'repeat_number', 'recurrence_time', 'date_deadline', 'recurrence_id',
+        }
+        if not self.env.context.get('skip_recurrence_schedule') and (recurrence_trigger_fields & set(vals.keys())):
+            processed_recs = set()
+            for task in self:
+                if task.recurring_task and task.recurrence_id and not task.parent_id and task.recurrence_id.id not in processed_recs:
+                    processed_recs.add(task.recurrence_id.id)
+                    tz_name = self.env.user.tz or self.env.context.get('tz')
+                    if tz_name and not self.env.su:
+                        task.recurrence_id.sudo().recurrence_tz = tz_name
+                    latest_task = self.sudo().search([
+                        ('recurrence_id', '=', task.recurrence_id.id),
+                        ('active', '=', True),
+                        ('parent_id', '=', False),
+                    ], order='id desc', limit=1) or task
+                    task.recurrence_id.sudo()._schedule_next_occurrence(latest_task)
         return res
 
 class ProjectTaskType(models.Model):
@@ -579,39 +626,215 @@ class AccountAnalyticLine(models.Model):
 class ProjectTaskRecurrence(models.Model):
     _inherit = 'project.task.recurrence'
 
+    repeat_type = fields.Selection(
+        selection_add=[('after', 'After')],
+        ondelete={'after': 'set default'},
+    )
+    repeat_number = fields.Integer(string='Number of Repetitions', default=1)
     pending_task_id = fields.Many2one('project.task', string="Pending Task for Recurrence")
     next_recurrence_datetime = fields.Datetime(string="Next Recurrence Date/Time")
+    recurrence_tz = fields.Char(string="Recurrence Timezone")
+
+    def init(self):
+        super().init()
+        self.env.cr.execute("""
+            ALTER TABLE project_task_recurrence
+            ADD COLUMN IF NOT EXISTS repeat_number integer DEFAULT 1,
+            ADD COLUMN IF NOT EXISTS recurrence_tz varchar;
+        """)
+
+    @api.constrains('repeat_type', 'repeat_until')
+    def _check_repeat_until_date(self):
+        today = fields.Date.today()
+        for rec in self:
+            if rec.repeat_type == 'until':
+                if not rec.repeat_until:
+                    raise ValidationError(_('Please select an end date for Until recurrence.'))
+                if rec.repeat_until < today:
+                    raise ValidationError(_('The end date should be in the future'))
+
+    @api.model
+    def _to_date(self, val):
+        if not val:
+            return False
+        return val.date() if isinstance(val, datetime) else val
+
+    def _get_recurrence_tz(self, occurrence_from=None):
+        self.ensure_one()
+        return (
+            self.recurrence_tz
+            or (occurrence_from and (occurrence_from.write_uid.tz or occurrence_from.create_uid.tz))
+            or self.env.context.get('tz')
+            or self.env.user.tz
+            or 'Asia/Kolkata'
+        )
+
+    def _can_create_next_occurrence(self, next_date):
+        self.ensure_one()
+        if (self.repeat_interval or 0) <= 0:
+            return False
+        if self.repeat_type == 'until':
+            return bool(self.repeat_until and next_date <= self.repeat_until)
+        if self.repeat_type == 'after':
+            existing_count = self.env['project.task'].sudo().with_context(active_test=False).search_count([
+                ('recurrence_id', '=', self.id),
+            ])
+            return existing_count <= (self.repeat_number or 1)
+        return True
+
+    def _schedule_next_occurrence(self, occurrence_from):
+        self.ensure_one()
+        if not occurrence_from or not occurrence_from.exists() or not occurrence_from.recurring_task or not occurrence_from.active:
+            self.write({
+                'pending_task_id': False,
+                'next_recurrence_datetime': False,
+            })
+            return False
+
+        tz_name = self._get_recurrence_tz(occurrence_from)
+        try:
+            user_tz = pytz.timezone(tz_name)
+        except Exception:
+            user_tz = pytz.timezone('Asia/Kolkata')
+
+        now_utc = fields.Datetime.now()
+        now_local = pytz.utc.localize(now_utc).astimezone(user_tz)
+        today_local = now_local.date()
+
+        delta = self._get_recurrence_delta()
+        rec_time = occurrence_from.recurrence_time or 0.0
+        hours = int(rec_time) % 24
+        minutes = int(round((rec_time - int(rec_time)) * 60))
+        if minutes >= 60:
+            hours = (hours + 1) % 24
+            minutes = 0
+
+        base_date = self._to_date(occurrence_from.date_deadline)
+        if base_date and base_date >= today_local:
+            next_date = base_date + delta
+        else:
+            today_candidate_local = user_tz.localize(datetime.combine(today_local, time(hours, minutes)))
+            if today_candidate_local > now_local:
+                next_date = today_local
+            else:
+                next_date = today_local + delta
+
+        if not self._can_create_next_occurrence(next_date):
+            self.write({
+                'pending_task_id': False,
+                'next_recurrence_datetime': False,
+            })
+            return False
+
+        local_dt = user_tz.localize(datetime.combine(next_date, time(hours, minutes)))
+        utc_dt = local_dt.astimezone(pytz.utc).replace(tzinfo=None)
+
+        self.write({
+            'pending_task_id': occurrence_from.id,
+            'next_recurrence_datetime': utc_dt,
+        })
+        return utc_dt
 
     def _create_next_occurrence(self, occurrence_from):
-        self.ensure_one()
-        # Prevent double mail_followers creation (from standard)
-        if (
-            self.repeat_type != 'until' or not occurrence_from.date_deadline or
-            self.repeat_until and (occurrence_from.date_deadline + self._get_recurrence_delta()).date() <= self.repeat_until
-        ):
-            delta = self._get_recurrence_delta()
-            next_date = occurrence_from.date_deadline + delta if occurrence_from.date_deadline else fields.Date.today() + delta
-            
-            hours = int(occurrence_from.recurrence_time)
-            minutes = int((occurrence_from.recurrence_time - hours) * 60)
-            
-            user_tz = pytz.timezone(self.env.user.tz or 'UTC')
-            local_dt = user_tz.localize(datetime.combine(next_date, time(hours, minutes)))
-            utc_dt = local_dt.astimezone(pytz.utc).replace(tzinfo=None)
-            
-            self.pending_task_id = occurrence_from.id
-            self.next_recurrence_datetime = utc_dt
+        # Schedule time-based recurrence instead of creating immediately on task completion
+        return self._schedule_next_occurrence(occurrence_from)
+
+    def _create_next_occurrence_values(self, occurrence_from, target_date=None):
+        target_date = target_date or self.env.context.get('recurrence_target_date')
+        create_values = super()._create_next_occurrence_values(occurrence_from)
+        if occurrence_from.parent_id:
+            if target_date:
+                cur_deadline = self._to_date(create_values.get('date_deadline'))
+                if not cur_deadline or cur_deadline < target_date:
+                    create_values['date_deadline'] = target_date
+            create_values['state'] = '01_in_progress'
+            create_values['task_progress'] = '0'
+        else:
+            if target_date:
+                create_values['date_deadline'] = target_date
+            create_values['state'] = '01_in_progress'
+            create_values['task_progress'] = '0'
+            create_values['recurring_task'] = True
+            create_values['recurrence_time'] = occurrence_from.recurrence_time
+        return create_values
 
     @api.model
     def _cron_generate_delayed_recurring_tasks(self):
+        # 1. Auto-schedule any active recurrences that don't have a pending schedule yet
+        unscheduled = self.search([
+            ('pending_task_id', '=', False),
+            ('next_recurrence_datetime', '=', False),
+            ('task_ids', '!=', False),
+        ])
+        for rec in unscheduled:
+            latest_task = self.env['project.task'].sudo().search([
+                ('recurrence_id', '=', rec.id),
+                ('recurring_task', '=', True),
+                ('active', '=', True),
+                ('parent_id', '=', False),
+            ], order='id desc', limit=1)
+            if latest_task:
+                rec._schedule_next_occurrence(latest_task)
+
+        # 2. Generate due recurring tasks regardless of whether previous task is Done or not
+        now_utc = fields.Datetime.now()
         records = self.search([
             ('pending_task_id', '!=', False),
-            ('next_recurrence_datetime', '<=', fields.Datetime.now())
+            ('next_recurrence_datetime', '<=', now_utc),
         ])
         for rec in records:
-            if rec.pending_task_id:
-                rec.pending_task_id.with_context(copy_project=True).sudo().copy(
-                    rec._create_next_occurrence_values(rec.pending_task_id)
-                )
-                rec.pending_task_id = False
-                rec.next_recurrence_datetime = False
+            task = rec.pending_task_id.sudo()
+            if not task.exists() or not task.recurring_task or not task.active:
+                task = self.env['project.task'].sudo().search([
+                    ('recurrence_id', '=', rec.id),
+                    ('recurring_task', '=', True),
+                    ('active', '=', True),
+                    ('parent_id', '=', False),
+                ], order='id desc', limit=1)
+                if not task:
+                    rec.write({
+                        'pending_task_id': False,
+                        'next_recurrence_datetime': False,
+                    })
+                    continue
+
+            tz_name = rec._get_recurrence_tz(task)
+            try:
+                user_tz = pytz.timezone(tz_name)
+            except Exception:
+                user_tz = pytz.timezone('Asia/Kolkata')
+
+            today_local = pytz.utc.localize(now_utc).astimezone(user_tz).date()
+            scheduled_local_date = pytz.utc.localize(rec.next_recurrence_datetime).astimezone(user_tz).date()
+            target_date = scheduled_local_date if scheduled_local_date >= today_local else today_local
+
+            if not rec._can_create_next_occurrence(target_date):
+                rec.write({
+                    'pending_task_id': False,
+                    'next_recurrence_datetime': False,
+                })
+                continue
+
+            already_created = self.env['project.task'].sudo().search_count([
+                ('recurrence_id', '=', rec.id),
+                ('date_deadline', '=', target_date),
+                ('id', '>', task.id),
+            ])
+            if already_created:
+                latest_task = self.env['project.task'].sudo().search([
+                    ('recurrence_id', '=', rec.id),
+                    ('recurring_task', '=', True),
+                    ('active', '=', True),
+                    ('parent_id', '=', False),
+                ], order='id desc', limit=1) or task
+                rec._schedule_next_occurrence(latest_task)
+                continue
+
+            copy_vals = rec.with_context(
+                recurrence_target_date=target_date,
+            )._create_next_occurrence_values(task, target_date=target_date)
+            new_task = task.with_context(
+                copy_project=True,
+                skip_recurrence_schedule=True,
+            ).sudo().copy(copy_vals)
+            rec._schedule_next_occurrence(new_task)

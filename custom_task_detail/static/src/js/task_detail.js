@@ -669,7 +669,8 @@ export class TaskDetailView extends Component {
             this.notify(payload.recurring_task ? "Recurrence enabled & saved." : "Recurrence disabled.", "success");
         } catch (err) {
             console.error("Error saving recurrence:", err);
-            this.notify("Could not save recurrence settings.", "danger");
+            const msg = (err && err.data && err.data.message) ? err.data.message : "Could not save recurrence settings.";
+            this.notify(msg, "danger");
         }
     }
 

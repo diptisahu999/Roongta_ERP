@@ -571,6 +571,9 @@ class ProjectTask(models.Model):
             except Exception:
                 pass
 
+        if write_vals.get('recurring_task') and write_vals.get('repeat_type') == 'until' and not write_vals.get('repeat_until'):
+            raise UserError(_("Please select an end date for 'Until date' recurrence."))
+
         valid_vals = {k: v for k, v in write_vals.items() if k in task._fields}
         if valid_vals:
             task.write(valid_vals)
