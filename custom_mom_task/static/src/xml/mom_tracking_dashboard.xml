@@ -192,6 +192,9 @@
                                         </div>
                                         <div class="d-flex align-items-center gap-2">
                                             <span class="tt-date-text" t-esc="m.date"/>
+                                            <button type="button" class="tt-card-action-btn tt-btn-edit" t-on-click.stop="() => this.openEditMOMModal(m)" title="Edit Minutes of Meeting">
+                                                <i class="fa fa-pencil"/>
+                                            </button>
                                             <button type="button" class="tt-card-action-btn tt-btn-delete" t-on-click.stop="() => this.deleteMOM(m.id)" title="Delete Minutes of Meeting">
                                                 <i class="fa fa-trash-o"/>
                                             </button>
@@ -454,16 +457,18 @@
             </div>
         </div>
 
-        <!-- ═══ MODAL 1: NEW MOM ═══ -->
+        <!-- ═══ MODAL 1: NEW / EDIT MOM ═══ -->
         <t t-if="state.showNewMOMModal">
             <div class="tt-modal-backdrop" t-on-click="closeNewMOMModal">
                 <div class="tt-modal-card" t-on-click="(e) => e.stopPropagation()">
                     <div class="tt-modal-header">
                         <div class="d-flex align-items-center gap-2">
                             <div class="tt-tile-icon-box tt-icon-blue" style="width: 32px; height: 32px; font-size: 14px;">
-                                <i class="fa fa-file-text-o"/>
+                                <i class="fa" t-att-class="state.editingMOMId ? 'fa-pencil' : 'fa-file-text-o'"/>
                             </div>
-                            <h4 class="mb-0">Record Minutes of Meeting (MOM)</h4>
+                            <h4 class="mb-0">
+                                <t t-esc="state.editingMOMId ? 'Edit Minutes of Meeting (MOM)' : 'Record Minutes of Meeting (MOM)'"/>
+                            </h4>
                         </div>
                         <button type="button" class="tt-modal-close-btn" t-on-click="closeNewMOMModal">
                             <i class="fa fa-times"/>
@@ -475,6 +480,9 @@
                         <div class="tt-form-group">
                             <label class="tt-form-label">Linked Task *</label>
                             <select class="tt-form-control" t-model="state.newMOM.task_id">
+                                <t t-if="state.editingMOMId &amp;&amp; !this.hasMOMTaskInList()">
+                                    <option t-att-value="state.newMOM.task_id" t-esc="'#' + state.newMOM.task_id + ' - ' + (state.newMOM.task_name || 'Task')"/>
+                                </t>
                                 <t t-foreach="state.tasksSimple" t-as="tsk" t-key="tsk.id">
                                     <option t-att-value="tsk.id" t-esc="tsk.name"/>
                                 </t>
@@ -555,7 +563,7 @@
                     <div class="tt-modal-footer">
                         <button type="button" class="tt-btn tt-btn-outline" t-on-click="closeNewMOMModal">Cancel</button>
                         <button type="button" class="tt-btn tt-btn-primary" t-on-click="saveNewMOM">
-                            <i class="fa fa-check me-1"/> Save MOM
+                            <i class="fa fa-check me-1"/> <t t-esc="state.editingMOMId ? 'Update MOM' : 'Save MOM'"/>
                         </button>
                     </div>
                 </div>

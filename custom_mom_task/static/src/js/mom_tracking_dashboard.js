@@ -39,12 +39,14 @@ export class MOMTrackingDashboard extends Component {
             },
             expandedMOMs: {},
             attendeeSearch: "",
-            // New MOM modal state
+            // New / Edit MOM modal state
             showNewMOMModal: false,
+            editingMOMId: null,
             newMOM: {
                 name: "",
                 task_id: null,
-                date: new Date().toISOString().slice(0, 16),
+                task_name: "",
+                date: "",
                 attendee_ids: [],
                 key_discussion: "",
                 decisions: "",
@@ -153,7 +155,7 @@ export class MOMTrackingDashboard extends Component {
                     this.notification.add("Could not delete Minutes of Meeting.", { type: "danger" });
                 }
             },
-            cancel: () => {},
+            cancel: () => { },
         });
     }
 
@@ -173,17 +175,25 @@ export class MOMTrackingDashboard extends Component {
                     this.notification.add("Could not delete blocker.", { type: "danger" });
                 }
             },
-            cancel: () => {},
+            cancel: () => { },
         });
     }
 
-    // ═══ Modal Handlers: New MOM ═══
+    // ═══ Modal Handlers: New & Edit MOM ═══
+    _getNowLocalInputValue() {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
     openNewMOMModal(preselectedTaskId = null) {
         this.state.attendeeSearch = "";
+        this.state.editingMOMId = null;
         this.state.newMOM = {
             name: "",
             task_id: preselectedTaskId || (this.state.tasksSimple[0]?.id || null),
-            date: new Date().toISOString().slice(0, 16),
+            task_name: "",
+            date: this._getNowLocalInputValue(),
             attendee_ids: [],
             key_discussion: "",
             decisions: "",
@@ -192,9 +202,33 @@ export class MOMTrackingDashboard extends Component {
         this.state.showNewMOMModal = true;
     }
 
+    openEditMOMModal(mom) {
+        if (!mom) return;
+        this.state.attendeeSearch = "";
+        this.state.editingMOMId = mom.id;
+        this.state.newMOM = {
+            name: mom.name || "",
+            task_id: mom.task_id || (this.state.tasksSimple[0]?.id || null),
+            task_name: mom.task_name || "",
+            date: mom.date_iso || this._getNowLocalInputValue(),
+            attendee_ids: (mom.attendees || []).map(a => a.id),
+            key_discussion: mom.key_discussion || "",
+            decisions: mom.decisions || "",
+            action_items: mom.action_items || "",
+        };
+        this.state.showNewMOMModal = true;
+    }
+
     closeNewMOMModal() {
         this.state.showNewMOMModal = false;
+        this.state.editingMOMId = null;
         this.state.attendeeSearch = "";
+    }
+
+    hasMOMTaskInList() {
+        const tid = parseInt(this.state.newMOM.task_id);
+        if (!tid) return true;
+        return (this.state.tasksSimple || []).some(t => t.id === tid);
     }
 
     clearAttendeeSearch() {
@@ -229,19 +263,24 @@ export class MOMTrackingDashboard extends Component {
             const vals = {
                 name: this.state.newMOM.name,
                 task_id: parseInt(this.state.newMOM.task_id),
-                date: this.state.newMOM.date ? this.state.newMOM.date.replace("T", " ") + ":00" : false,
+                date: this.state.newMOM.date || false,
                 attendee_ids: [[6, 0, this.state.newMOM.attendee_ids]],
                 key_discussion: this.state.newMOM.key_discussion,
                 decisions: this.state.newMOM.decisions,
                 action_items: this.state.newMOM.action_items,
             };
 
-            await this.orm.call("project.task", "create_task_mom", [vals]);
-            this.notification.add("Minutes of Meeting saved successfully!", { type: "success" });
+            if (this.state.editingMOMId) {
+                await this.orm.call("project.task", "update_task_mom", [this.state.editingMOMId, vals]);
+                this.notification.add("Minutes of Meeting updated successfully!", { type: "success" });
+            } else {
+                await this.orm.call("project.task", "create_task_mom", [vals]);
+                this.notification.add("Minutes of Meeting saved successfully!", { type: "success" });
+            }
             this.closeNewMOMModal();
             await this.loadData();
         } catch (err) {
-            console.error("Error creating MOM:", err);
+            console.error("Error saving MOM:", err);
             this.notification.add("Could not save MOM.", { type: "danger" });
         }
     }

@@ -1081,3 +1081,8 @@
     color: #ef4444 !important;
     background: #fee2e2;
 }
+
+.tt-card-action-btn.tt-btn-edit:hover {
+    color: #2563eb !important;
+    background: #dbeafe;
+}

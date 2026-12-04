@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-from odoo import models, fields, api
+from odoo import models, fields, api, _
+from odoo.exceptions import UserError
 from datetime import datetime, date
 import pytz
 import logging
@@ -193,9 +194,12 @@ class ProjectTask(models.Model):
         mom_list = []
         for m in moms:
             dt_formatted = ""
+            dt_iso = ""
             if m.date:
                 utc_dt = pytz.utc.localize(m.date) if m.date.tzinfo is None else m.date
-                dt_formatted = utc_dt.astimezone(user_tz).strftime('%d %b %Y, %I:%M %p')
+                local_dt = utc_dt.astimezone(user_tz)
+                dt_formatted = local_dt.strftime('%d %b %Y, %I:%M %p')
+                dt_iso = local_dt.strftime('%Y-%m-%dT%H:%M')
 
             attendees = [{'id': u.id, 'name': u.name} for u in m.attendee_ids]
             mom_list.append({
@@ -206,6 +210,7 @@ class ProjectTask(models.Model):
                 'project_name': m.project_id.name or 'General',
                 'dept_name': m.department_id.name or 'General',
                 'date': dt_formatted,
+                'date_iso': dt_iso,
                 'attendees': attendees,
                 'key_discussion': m.key_discussion or '',
                 'decisions': m.decisions or '',
@@ -375,9 +380,40 @@ class ProjectTask(models.Model):
         }
 
     @api.model
+    def _prepare_mom_vals(self, vals):
+        """Normalize MOM payload values including converting local datetime to UTC."""
+        prepared = dict(vals or {})
+        date_val = prepared.get('date')
+        if date_val:
+            user_tz_name = self.env.user.tz or 'Asia/Kolkata'
+            try:
+                user_tz = pytz.timezone(user_tz_name)
+            except Exception:
+                user_tz = pytz.timezone('Asia/Kolkata')
+            dt_str = str(date_val).strip().replace('T', ' ')
+            if len(dt_str) == 16:
+                dt_str += ':00'
+            try:
+                naive_dt = datetime.strptime(dt_str[:19], '%Y-%m-%d %H:%M:%S')
+                utc_dt = user_tz.localize(naive_dt).astimezone(pytz.utc).replace(tzinfo=None)
+                prepared['date'] = fields.Datetime.to_string(utc_dt)
+            except Exception:
+                prepared['date'] = dt_str
+        return prepared
+
+    @api.model
     def create_task_mom(self, vals):
         """Create a new Minutes of Meeting record."""
-        return self.env['project.task.mom'].create(vals).id
+        return self.env['project.task.mom'].create(self._prepare_mom_vals(vals)).id
+
+    @api.model
+    def update_task_mom(self, mom_id, vals):
+        """Update an existing Minutes of Meeting record."""
+        mom = self.env['project.task.mom'].browse(int(mom_id))
+        if not mom.exists():
+            raise UserError(_("Minutes of Meeting record not found."))
+        mom.write(self._prepare_mom_vals(vals))
+        return True
 
     @api.model
     def create_task_blocker(self, vals):
