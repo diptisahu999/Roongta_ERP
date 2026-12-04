@@ -38,6 +38,7 @@ export class MOMTrackingDashboard extends Component {
                 search_term: "",
             },
             expandedMOMs: {},
+            attendeeSearch: "",
             // New MOM modal state
             showNewMOMModal: false,
             newMOM: {
@@ -178,6 +179,7 @@ export class MOMTrackingDashboard extends Component {
 
     // ═══ Modal Handlers: New MOM ═══
     openNewMOMModal(preselectedTaskId = null) {
+        this.state.attendeeSearch = "";
         this.state.newMOM = {
             name: "",
             task_id: preselectedTaskId || (this.state.tasksSimple[0]?.id || null),
@@ -192,6 +194,20 @@ export class MOMTrackingDashboard extends Component {
 
     closeNewMOMModal() {
         this.state.showNewMOMModal = false;
+        this.state.attendeeSearch = "";
+    }
+
+    clearAttendeeSearch() {
+        this.state.attendeeSearch = "";
+    }
+
+    getFilteredAttendees() {
+        const users = this.state.users || [];
+        const q = (this.state.attendeeSearch || "").trim().toLowerCase();
+        if (!q) {
+            return users;
+        }
+        return users.filter(u => (u.name || "").toLowerCase().includes(q));
     }
 
     toggleMOMAttendee(userId) {

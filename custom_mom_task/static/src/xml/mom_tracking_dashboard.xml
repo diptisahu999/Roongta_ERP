@@ -495,9 +495,36 @@
 
                         <!-- Attendees -->
                         <div class="tt-form-group">
-                            <label class="tt-form-label">Attendees</label>
+                            <div class="tt-attendee-header-row">
+                                <label class="tt-form-label">
+                                    Attendees
+                                    <t t-if="state.newMOM.attendee_ids &amp;&amp; state.newMOM.attendee_ids.length > 0">
+                                        <span class="tt-attendee-count-badge" t-esc="state.newMOM.attendee_ids.length + ' selected'"/>
+                                    </t>
+                                </label>
+                                <div class="tt-attendee-search-wrap">
+                                    <i class="fa fa-search tt-attendee-search-icon"/>
+                                    <input type="text"
+                                           class="tt-attendee-search-input"
+                                           placeholder="Search attendees..."
+                                           t-model="state.attendeeSearch"/>
+                                    <t t-if="state.attendeeSearch">
+                                        <button type="button"
+                                                class="tt-attendee-search-clear"
+                                                t-on-click="clearAttendeeSearch"
+                                                title="Clear search">
+                                            <i class="fa fa-times"/>
+                                        </button>
+                                    </t>
+                                </div>
+                            </div>
                             <div class="tt-attendee-select-grid">
-                                <t t-foreach="state.users" t-as="u" t-key="u.id">
+                                <t t-if="!this.getFilteredAttendees() || this.getFilteredAttendees().length === 0">
+                                    <div class="tt-attendee-empty text-muted">
+                                        No attendees found matching "<t t-esc="state.attendeeSearch"/>"
+                                    </div>
+                                </t>
+                                <t t-foreach="this.getFilteredAttendees()" t-as="u" t-key="u.id">
                                     <div class="tt-user-checkbox-item" t-att-class="{'selected': state.newMOM.attendee_ids.includes(u.id)}" t-on-click="() => this.toggleMOMAttendee(u.id)">
                                         <i class="fa" t-att-class="state.newMOM.attendee_ids.includes(u.id) ? 'fa-check-square text-primary' : 'fa-square-o text-muted'"/>
                                         <span t-esc="u.name"/>
