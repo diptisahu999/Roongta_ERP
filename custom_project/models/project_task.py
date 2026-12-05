@@ -1,6 +1,8 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import ValidationError, UserError
-from datetime import datetime, time, timedelta
+from datetime import datetime, date, time, timedelta
+from dateutil.relativedelta import relativedelta
+import calendar
 import pytz
 import logging
 
@@ -135,6 +137,19 @@ class ProjectTask(models.Model):
     )
     repeat_number = fields.Integer(
         string='Number of Repetitions',
+        default=1,
+        compute='_compute_repeat',
+        compute_sudo=True,
+        readonly=False,
+    )
+    repeat_weekdays = fields.Char(
+        string='Repeat Weekdays',
+        compute='_compute_repeat',
+        compute_sudo=True,
+        readonly=False,
+    )
+    repeat_month_day = fields.Integer(
+        string='Day of Month',
         default=1,
         compute='_compute_repeat',
         compute_sudo=True,
@@ -329,7 +344,7 @@ class ProjectTask(models.Model):
 
     @api.model
     def _get_recurrence_fields(self):
-        return super()._get_recurrence_fields() + ['repeat_number']
+        return super()._get_recurrence_fields() + ['repeat_number', 'repeat_weekdays', 'repeat_month_day']
 
     def _inverse_state(self):
         # Do NOT create next recurrence when marking a task as Done.
@@ -467,7 +482,8 @@ class ProjectTask(models.Model):
 
         recurrence_trigger_fields = {
             'recurring_task', 'repeat_interval', 'repeat_unit', 'repeat_type',
-            'repeat_until', 'repeat_number', 'recurrence_time', 'date_deadline', 'recurrence_id',
+            'repeat_until', 'repeat_number', 'repeat_weekdays', 'repeat_month_day',
+            'recurrence_time', 'date_deadline', 'recurrence_id',
         }
         if not self.env.context.get('skip_recurrence_schedule') and (recurrence_trigger_fields & set(vals.keys())):
             processed_recs = set()
@@ -631,6 +647,8 @@ class ProjectTaskRecurrence(models.Model):
         ondelete={'after': 'set default'},
     )
     repeat_number = fields.Integer(string='Number of Repetitions', default=1)
+    repeat_weekdays = fields.Char(string='Repeat Weekdays')
+    repeat_month_day = fields.Integer(string='Day of Month', default=1)
     pending_task_id = fields.Many2one('project.task', string="Pending Task for Recurrence")
     next_recurrence_datetime = fields.Datetime(string="Next Recurrence Date/Time")
     recurrence_tz = fields.Char(string="Recurrence Timezone")
@@ -640,7 +658,9 @@ class ProjectTaskRecurrence(models.Model):
         self.env.cr.execute("""
             ALTER TABLE project_task_recurrence
             ADD COLUMN IF NOT EXISTS repeat_number integer DEFAULT 1,
-            ADD COLUMN IF NOT EXISTS recurrence_tz varchar;
+            ADD COLUMN IF NOT EXISTS recurrence_tz varchar,
+            ADD COLUMN IF NOT EXISTS repeat_weekdays varchar,
+            ADD COLUMN IF NOT EXISTS repeat_month_day integer DEFAULT 1;
         """)
 
     @api.constrains('repeat_type', 'repeat_until')
@@ -691,6 +711,54 @@ class ProjectTaskRecurrence(models.Model):
             return utc_dt.astimezone(user_tz).date()
         return dt_val
 
+    @api.model
+    def _clamp_month_date(self, year, month, dom):
+        dom = max(1, min(31, int(dom or 1)))
+        last_day = calendar.monthrange(year, month)[1]
+        return date(year, month, min(dom, last_day))
+
+    def _get_parsed_weekdays(self, fallback_weekday):
+        self.ensure_one()
+        parsed = []
+        if self.repeat_weekdays:
+            for part in str(self.repeat_weekdays).split(','):
+                part = part.strip()
+                if part.isdigit():
+                    w = int(part)
+                    if 0 <= w <= 6 and w not in parsed:
+                        parsed.append(w)
+        if not parsed:
+            parsed = [fallback_weekday]
+        return sorted(parsed)
+
+    def _advance_next_date_from(self, base_date):
+        self.ensure_one()
+        interval = max(1, self.repeat_interval or 1)
+        unit = self.repeat_unit or 'week'
+
+        if unit == 'day':
+            return base_date + relativedelta(days=interval)
+
+        if unit == 'week':
+            weekdays = self._get_parsed_weekdays(base_date.weekday())
+            later_same_week = [w for w in weekdays if w > base_date.weekday()]
+            if later_same_week:
+                return base_date + timedelta(days=(later_same_week[0] - base_date.weekday()))
+            base_monday = base_date - timedelta(days=base_date.weekday())
+            next_week_monday = base_monday + timedelta(weeks=interval)
+            return next_week_monday + timedelta(days=weekdays[0])
+
+        if unit == 'month':
+            dom = max(1, min(31, int(self.repeat_month_day or base_date.day)))
+            if interval == 1:
+                same_month_candidate = self._clamp_month_date(base_date.year, base_date.month, dom)
+                if same_month_candidate > base_date:
+                    return same_month_candidate
+            target_month_first = date(base_date.year, base_date.month, 1) + relativedelta(months=interval)
+            return self._clamp_month_date(target_month_first.year, target_month_first.month, dom)
+
+        return base_date + self._get_recurrence_delta()
+
     def _compute_schedule_info(self, occurrence_from, from_user_save=False):
         self.ensure_one()
         tz_name = self._get_recurrence_tz(occurrence_from)
@@ -703,7 +771,6 @@ class ProjectTaskRecurrence(models.Model):
         now_local = pytz.utc.localize(now_utc).astimezone(user_tz)
         today_local = now_local.date()
 
-        delta = self._get_recurrence_delta()
         rec_time = occurrence_from.recurrence_time or 0.0
         hours = int(rec_time) % 24
         minutes = int(round((rec_time - int(rec_time)) * 60))
@@ -716,13 +783,25 @@ class ProjectTaskRecurrence(models.Model):
         rec_created_local = self._to_local_date(self.create_date, user_tz) or today_local
         anchor_date = max(task_created_local, rec_created_local)
 
-        next_date = anchor_date + delta
-        if from_user_save and next_date < today_local:
+        next_date = self._advance_next_date_from(anchor_date)
+        if from_user_save:
+            unit = self.repeat_unit or 'week'
             today_candidate_local = user_tz.localize(datetime.combine(today_local, time(hours, minutes)))
-            if today_candidate_local > now_local:
-                next_date = today_local
-            else:
-                next_date = today_local + delta
+            if next_date < today_local:
+                if unit == 'week':
+                    weekdays = self._get_parsed_weekdays(today_local.weekday())
+                    if today_local.weekday() in weekdays and today_candidate_local > now_local:
+                        next_date = today_local
+                    else:
+                        next_date = self._advance_next_date_from(today_local)
+                elif unit == 'month':
+                    dom = max(1, min(31, int(self.repeat_month_day or today_local.day)))
+                    if today_local == self._clamp_month_date(today_local.year, today_local.month, dom) and today_candidate_local > now_local:
+                        next_date = today_local
+                    else:
+                        next_date = self._advance_next_date_from(today_local)
+                else:
+                    next_date = today_local if today_candidate_local > now_local else self._advance_next_date_from(today_local)
 
         local_dt = user_tz.localize(datetime.combine(next_date, time(hours, minutes)))
         utc_dt = local_dt.astimezone(pytz.utc).replace(tzinfo=None)

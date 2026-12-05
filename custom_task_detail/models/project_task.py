@@ -425,6 +425,8 @@ class ProjectTask(models.Model):
         repeat_type = getattr(task, 'repeat_type', 'forever') or 'forever'
         repeat_until = str(task.repeat_until) if getattr(task, 'repeat_until', False) else ''
         repeat_number = getattr(task, 'repeat_number', 1) or 1
+        repeat_weekdays = getattr(task, 'repeat_weekdays', '') or ''
+        repeat_month_day = getattr(task, 'repeat_month_day', 1) or 1
         recurrence_time = getattr(task, 'recurrence_time', 0.0) or 0.0
         recurrence_message = getattr(task, 'recurrence_message', '') or ''
         rec_hrs = int(recurrence_time)
@@ -475,6 +477,8 @@ class ProjectTask(models.Model):
             'repeat_type': repeat_type,
             'repeat_until': repeat_until,
             'repeat_number': repeat_number,
+            'repeat_weekdays': repeat_weekdays,
+            'repeat_month_day': repeat_month_day,
             'recurrence_time': recurrence_time,
             'recurrence_time_str': recurrence_time_str,
             'recurrence_message': recurrence_message,
@@ -565,14 +569,29 @@ class ProjectTask(models.Model):
                 write_vals['repeat_number'] = int(vals['repeat_number'])
             except Exception:
                 pass
+        if 'repeat_weekdays' in vals:
+            write_vals['repeat_weekdays'] = str(vals['repeat_weekdays'] or '')
+        if 'repeat_month_day' in vals and vals['repeat_month_day']:
+            try:
+                dom = int(vals['repeat_month_day'])
+                write_vals['repeat_month_day'] = max(1, min(31, dom))
+            except Exception:
+                pass
         if 'recurrence_time' in vals:
             try:
                 write_vals['recurrence_time'] = float(vals['recurrence_time'])
             except Exception:
                 pass
 
-        if write_vals.get('recurring_task') and write_vals.get('repeat_type') == 'until' and not write_vals.get('repeat_until'):
-            raise UserError(_("Please select an end date for 'Until date' recurrence."))
+        if write_vals.get('recurring_task'):
+            if write_vals.get('repeat_unit') == 'week' and not write_vals.get('repeat_weekdays'):
+                raise UserError(_("Please select at least one day of the week."))
+            if write_vals.get('repeat_unit') == 'month':
+                dom_val = write_vals.get('repeat_month_day')
+                if not dom_val or dom_val < 1 or dom_val > 31:
+                    raise UserError(_("Please enter a valid day of month (1 to 31)."))
+            if write_vals.get('repeat_type') == 'until' and not write_vals.get('repeat_until'):
+                raise UserError(_("Please select an end date for 'Until date' recurrence."))
 
         valid_vals = {k: v for k, v in write_vals.items() if k in task._fields}
         if valid_vals:

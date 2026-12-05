@@ -140,6 +140,8 @@ export class TaskDetailView extends Component {
                 repeat_type: "forever",
                 repeat_until: "",
                 repeat_number: 1,
+                repeat_weekdays: [],
+                repeat_month_day: 1,
                 recurrence_time_str: "00:00",
             },
             deadlineModalOpen: false,
@@ -594,6 +596,16 @@ export class TaskDetailView extends Component {
         this.closeAllDropdowns();
         this.state.recurrencePopoverOpen = !cur;
         if (this.state.recurrencePopoverOpen) {
+            const rawWeekdays = (this.state.task && this.state.task.repeat_weekdays) || "";
+            let parsedWeekdays = rawWeekdays
+                .split(",")
+                .map(s => s.trim())
+                .filter(s => s !== "" && !isNaN(parseInt(s)))
+                .map(s => parseInt(s));
+            if (parsedWeekdays.length === 0) {
+                const jsDay = new Date().getDay(); // 0=Sun..6=Sat
+                parsedWeekdays = [jsDay === 0 ? 6 : jsDay - 1];
+            }
             this.state.recurrenceDraft = {
                 recurring_task: !!(this.state.task && this.state.task.recurring_task),
                 repeat_interval: (this.state.task && this.state.task.repeat_interval) || 1,
@@ -601,8 +613,47 @@ export class TaskDetailView extends Component {
                 repeat_type: (this.state.task && this.state.task.repeat_type) || "forever",
                 repeat_until: (this.state.task && this.state.task.repeat_until) || "",
                 repeat_number: (this.state.task && this.state.task.repeat_number) || 1,
+                repeat_weekdays: parsedWeekdays,
+                repeat_month_day: (this.state.task && this.state.task.repeat_month_day) || new Date().getDate(),
                 recurrence_time_str: (this.state.task && this.state.task.recurrence_time_str) || "00:00",
             };
+        }
+    }
+
+    getWeekdayOptions() {
+        return [
+            { id: 0, label: "Mon" },
+            { id: 1, label: "Tue" },
+            { id: 2, label: "Wed" },
+            { id: 3, label: "Thu" },
+            { id: 4, label: "Fri" },
+            { id: 5, label: "Sat" },
+            { id: 6, label: "Sun" },
+        ];
+    }
+
+    toggleRecurrenceWeekday(dayIdx) {
+        if (!this.state.recurrenceDraft.repeat_weekdays) {
+            this.state.recurrenceDraft.repeat_weekdays = [];
+        }
+        const idx = this.state.recurrenceDraft.repeat_weekdays.indexOf(dayIdx);
+        if (idx > -1) {
+            if (this.state.recurrenceDraft.repeat_weekdays.length > 1) {
+                this.state.recurrenceDraft.repeat_weekdays.splice(idx, 1);
+            }
+        } else {
+            this.state.recurrenceDraft.repeat_weekdays.push(dayIdx);
+            this.state.recurrenceDraft.repeat_weekdays.sort((a, b) => a - b);
+        }
+    }
+
+    onRepeatUnitChange() {
+        const unit = this.state.recurrenceDraft.repeat_unit;
+        if (unit === "week" && (!this.state.recurrenceDraft.repeat_weekdays || this.state.recurrenceDraft.repeat_weekdays.length === 0)) {
+            const jsDay = new Date().getDay();
+            this.state.recurrenceDraft.repeat_weekdays = [jsDay === 0 ? 6 : jsDay - 1];
+        } else if (unit === "month" && !this.state.recurrenceDraft.repeat_month_day) {
+            this.state.recurrenceDraft.repeat_month_day = new Date().getDate();
         }
     }
 
@@ -622,10 +673,27 @@ export class TaskDetailView extends Component {
             return "Recurrence is currently disabled.";
         }
         const intVal = this.state.recurrenceDraft.repeat_interval || 1;
+        const unit = this.state.recurrenceDraft.repeat_unit || "week";
         const unitMap = { day: "Day", week: "Week", month: "Month", year: "Year" };
-        const unitLabel = unitMap[this.state.recurrenceDraft.repeat_unit] || "Week";
+        const unitLabel = unitMap[unit] || "Week";
         const plural = intVal > 1 ? `${unitLabel}s` : unitLabel;
         let txt = `Repeats every ${intVal} ${plural}`;
+
+        if (unit === "week") {
+            const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            const days = (this.state.recurrenceDraft.repeat_weekdays || [])
+                .map(d => dayNames[d])
+                .filter(Boolean);
+            if (days.length > 0) {
+                txt += ` on ${days.join(", ")}`;
+            }
+        } else if (unit === "month" && this.state.recurrenceDraft.repeat_month_day) {
+            txt += ` on date ${this.state.recurrenceDraft.repeat_month_day}`;
+        }
+
+        if (this.state.recurrenceDraft.recurrence_time_str) {
+            txt += ` at ${this.state.recurrenceDraft.recurrence_time_str}`;
+        }
 
         if (this.state.recurrenceDraft.repeat_type === "until" && this.state.recurrenceDraft.repeat_until) {
             txt += ` until ${this.state.recurrenceDraft.repeat_until}`;
@@ -634,15 +702,25 @@ export class TaskDetailView extends Component {
         } else {
             txt += " forever";
         }
-
-        if (this.state.recurrenceDraft.recurrence_time_str && this.state.recurrenceDraft.recurrence_time_str !== "00:00") {
-            txt += ` at ${this.state.recurrenceDraft.recurrence_time_str}`;
-        }
         return txt;
     }
 
     async saveRecurrenceSettings() {
         try {
+            if (this.state.recurrenceDraft.recurring_task && this.state.recurrenceDraft.repeat_unit === "week") {
+                if (!this.state.recurrenceDraft.repeat_weekdays || this.state.recurrenceDraft.repeat_weekdays.length === 0) {
+                    this.notify("Please select at least one weekday.", "warning");
+                    return;
+                }
+            }
+            if (this.state.recurrenceDraft.recurring_task && this.state.recurrenceDraft.repeat_unit === "month") {
+                const dom = parseInt(this.state.recurrenceDraft.repeat_month_day);
+                if (!dom || dom < 1 || dom > 31) {
+                    this.notify("Please enter a valid date of month (1 - 31).", "warning");
+                    return;
+                }
+            }
+
             let recTimeFloat = 0.0;
             if (this.state.recurrenceDraft.recurrence_time_str) {
                 const parts = this.state.recurrenceDraft.recurrence_time_str.split(":");
@@ -657,6 +735,8 @@ export class TaskDetailView extends Component {
                 repeat_type: this.state.recurrenceDraft.repeat_type || "forever",
                 repeat_until: this.state.recurrenceDraft.repeat_until || false,
                 repeat_number: parseInt(this.state.recurrenceDraft.repeat_number) || 1,
+                repeat_weekdays: (this.state.recurrenceDraft.repeat_weekdays || []).join(","),
+                repeat_month_day: parseInt(this.state.recurrenceDraft.repeat_month_day) || 1,
                 recurrence_time: recTimeFloat,
             };
 

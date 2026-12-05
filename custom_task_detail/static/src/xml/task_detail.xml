@@ -397,7 +397,9 @@
                                                                            class="ctd-rec-input"
                                                                            style="width: 70px;"
                                                                            t-model="state.recurrenceDraft.repeat_interval"/>
-                                                                    <select class="ctd-rec-select flex-grow-1" t-model="state.recurrenceDraft.repeat_unit">
+                                                                    <select class="ctd-rec-select flex-grow-1"
+                                                                            t-model="state.recurrenceDraft.repeat_unit"
+                                                                            t-on-change="onRepeatUnitChange">
                                                                         <option value="day">Days</option>
                                                                         <option value="week">Weeks</option>
                                                                         <option value="month">Months</option>
@@ -406,9 +408,44 @@
                                                                 </div>
                                                             </div>
 
-                                                            <!-- Recurrence Time (if supported) -->
+                                                            <!-- Weekdays Selector (when Weeks is selected) -->
+                                                            <t t-if="state.recurrenceDraft.repeat_unit === 'week'">
+                                                                <div class="ctd-rec-field-group">
+                                                                    <span class="ctd-rec-field-label">Repeat On Day(s)</span>
+                                                                    <div class="ctd-rec-weekday-grid">
+                                                                        <t t-foreach="this.getWeekdayOptions()" t-as="wd" t-key="wd.id">
+                                                                            <button type="button"
+                                                                                    class="ctd-rec-weekday-pill"
+                                                                                    t-att-class="{'active': (state.recurrenceDraft.repeat_weekdays || []).includes(wd.id)}"
+                                                                                    t-on-click="() => this.toggleRecurrenceWeekday(wd.id)">
+                                                                                <t t-esc="wd.label"/>
+                                                                            </button>
+                                                                        </t>
+                                                                    </div>
+                                                                </div>
+                                                            </t>
+
+                                                            <!-- Day of Month Selector (when Months is selected) -->
+                                                            <t t-if="state.recurrenceDraft.repeat_unit === 'month'">
+                                                                <div class="ctd-rec-field-group">
+                                                                    <span class="ctd-rec-field-label">On Day of Month (Date 1 - 31)</span>
+                                                                    <div class="ctd-rec-input-row">
+                                                                        <input type="number"
+                                                                               min="1"
+                                                                               max="31"
+                                                                               class="ctd-rec-input"
+                                                                               style="width: 85px;"
+                                                                               t-model="state.recurrenceDraft.repeat_month_day"/>
+                                                                        <span class="text-muted small">of every month</span>
+                                                                    </div>
+                                                                </div>
+                                                            </t>
+
+                                                            <!-- Recurrence Time (HH:MM) -->
                                                             <div class="ctd-rec-field-group">
-                                                                <span class="ctd-rec-field-label">Repeat Time (HH:MM)</span>
+                                                                <span class="ctd-rec-field-label">
+                                                                    <t t-esc="state.recurrenceDraft.repeat_unit === 'day' ? 'Every Day At Time (HH:MM)' : 'Repeat Time (HH:MM)'"/>
+                                                                </span>
                                                                 <input type="time"
                                                                        class="ctd-rec-input"
                                                                        t-model="state.recurrenceDraft.recurrence_time_str"/>
