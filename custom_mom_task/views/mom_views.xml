@@ -9,7 +9,7 @@
             <list string="Minutes of Meeting (MOM)" decoration-muted="not date">
                 <field name="date"/>
                 <field name="name" string="Meeting Subject"/>
-                <field name="task_id"/>
+                <field name="task_ids" widget="many2many_tags"/>
                 <field name="project_id"/>
                 <field name="department_id"/>
                 <field name="attendee_ids" widget="many2many_tags"/>
@@ -32,7 +32,7 @@
                     </div>
                     <group>
                         <group>
-                            <field name="task_id" options="{'no_create': True}"/>
+                            <field name="task_ids" widget="many2many_tags" options="{'no_create': True}"/>
                             <field name="project_id" readonly="1"/>
                             <field name="department_id" readonly="1"/>
                         </group>
@@ -64,7 +64,7 @@
         <field name="arch" type="xml">
             <search string="Search Minutes of Meeting">
                 <field name="name" string="Subject"/>
-                <field name="task_id"/>
+                <field name="task_ids"/>
                 <field name="project_id"/>
                 <field name="department_id"/>
                 <field name="attendee_ids"/>

@@ -203,9 +203,13 @@
 
                                     <h4 class="tt-mom-subject" t-esc="m.name"/>
 
-                                    <div class="tt-linked-task" t-on-click="() => this.openTask(m.task_id)" title="Click to view task">
-                                        <i class="fa fa-tasks text-primary me-1"/>
-                                        <span class="tt-task-link-name" t-esc="'#' + m.task_id + ' ' + m.task_name"/>
+                                    <div class="tt-linked-tasks-list">
+                                        <t t-foreach="(m.tasks &amp;&amp; m.tasks.length) ? m.tasks : (m.task_id ? [{id: m.task_id, name: '#' + m.task_id + ' - ' + m.task_name, title: m.task_name}] : [])" t-as="mt" t-key="mt.id">
+                                            <div class="tt-linked-task" t-on-click="() => this.openTask(mt.id)" title="Click to view task">
+                                                <i class="fa fa-tasks text-primary me-1"/>
+                                                <span class="tt-task-link-name" t-esc="'#' + mt.id + ' ' + this.getTaskDisplayTitle(mt)"/>
+                                            </div>
+                                        </t>
                                     </div>
 
                                     <!-- Attendees -->
@@ -460,7 +464,7 @@
         <!-- ═══ MODAL 1: NEW / EDIT MOM ═══ -->
         <t t-if="state.showNewMOMModal">
             <div class="tt-modal-backdrop" t-on-click="closeNewMOMModal">
-                <div class="tt-modal-card" t-on-click="(e) => e.stopPropagation()">
+                <div class="tt-modal-card" t-on-click="(e) => { e.stopPropagation(); this.closeTaskDropdown(); }">
                     <div class="tt-modal-header">
                         <div class="d-flex align-items-center gap-2">
                             <div class="tt-tile-icon-box tt-icon-blue" style="width: 32px; height: 32px; font-size: 14px;">
@@ -476,19 +480,6 @@
                     </div>
 
                     <div class="tt-modal-body">
-                        <!-- Linked Task -->
-                        <div class="tt-form-group">
-                            <label class="tt-form-label">Linked Task *</label>
-                            <select class="tt-form-control" t-model="state.newMOM.task_id">
-                                <t t-if="state.editingMOMId &amp;&amp; !this.hasMOMTaskInList()">
-                                    <option t-att-value="state.newMOM.task_id" t-esc="'#' + state.newMOM.task_id + ' - ' + (state.newMOM.task_name || 'Task')"/>
-                                </t>
-                                <t t-foreach="state.tasksSimple" t-as="tsk" t-key="tsk.id">
-                                    <option t-att-value="tsk.id" t-esc="tsk.name"/>
-                                </t>
-                            </select>
-                        </div>
-
                         <!-- Meeting Subject -->
                         <div class="tt-form-group">
                             <label class="tt-form-label">Meeting Subject / Title *</label>
@@ -558,6 +549,11 @@
                             <label class="tt-form-label">Action Items &amp; Next Steps</label>
                             <textarea class="tt-form-control" rows="2" placeholder="Action points, owners &amp; targets..." t-model="state.newMOM.action_items"/>
                         </div>
+
+                        <!-- Linked Task -->
+                        <div class="tt-form-group">
+                            <t t-call="custom_mom_task.ModalTaskSelector"/>
+                        </div>
                     </div>
 
                     <div class="tt-modal-footer">
@@ -573,7 +569,7 @@
         <!-- ═══ MODAL 2: REPORT BLOCKER ═══ -->
         <t t-if="state.showNewBlockerModal">
             <div class="tt-modal-backdrop" t-on-click="closeNewBlockerModal">
-                <div class="tt-modal-card" t-on-click="(e) => e.stopPropagation()">
+                <div class="tt-modal-card" t-on-click="(e) => { e.stopPropagation(); this.closeTaskDropdown(); }">
                     <div class="tt-modal-header">
                         <div class="d-flex align-items-center gap-2">
                             <div class="tt-tile-icon-box tt-icon-red" style="width: 32px; height: 32px; font-size: 14px;">
@@ -589,12 +585,7 @@
                     <div class="tt-modal-body">
                         <!-- Linked Task -->
                         <div class="tt-form-group">
-                            <label class="tt-form-label">Blocked Task *</label>
-                            <select class="tt-form-control" t-model="state.newBlocker.task_id">
-                                <t t-foreach="state.tasksSimple" t-as="tsk" t-key="tsk.id">
-                                    <option t-att-value="tsk.id" t-esc="tsk.name"/>
-                                </t>
-                            </select>
+                            <t t-call="custom_mom_task.ModalTaskSelector"/>
                         </div>
 
                         <!-- Description -->
@@ -681,6 +672,223 @@
             </div>
         </t>
 
+    </t>
+
+    <t t-name="custom_mom_task.ModalTaskSelector">
+        <div class="tt-task-selector-root" t-on-click.stop="() => {}">
+            <div class="tt-task-top-row">
+                <label class="tt-form-label tt-task-label">
+                    <t t-esc="this.isMultiTaskModal() ? 'Linked Tasks *' : 'Blocked Task *'"/>
+                    <t t-if="this.isMultiTaskModal() &amp;&amp; state.newMOM.task_ids &amp;&amp; state.newMOM.task_ids.length > 0">
+                        <span class="tt-attendee-count-badge" t-esc="state.newMOM.task_ids.length + ' selected'"/>
+                    </t>
+                </label>
+                <button type="button"
+                        class="tt-new-task-inline-btn"
+                        t-att-class="{'active': state.showQuickCreateTask}"
+                        t-on-click="toggleQuickCreateTask"
+                        title="Create a new task and link it immediately">
+                    <i class="fa me-1" t-att-class="state.showQuickCreateTask ? 'fa-times' : 'fa-plus'"/>
+                    <t t-esc="state.showQuickCreateTask ? 'Close New Task' : 'New Task'"/>
+                </button>
+            </div>
+
+            <div class="tt-task-controls-wrap">
+                <div class="tt-task-project-wrap">
+                    <i class="fa fa-folder-open-o tt-task-control-icon"/>
+                    <select class="tt-task-project-select"
+                            t-on-change="onModalTaskProjectChange"
+                            title="Filter tasks by project">
+                        <option value="all" t-att-selected="state.modalTaskProjectId === 'all'">All Projects</option>
+                        <option value="none" t-att-selected="state.modalTaskProjectId === 'none'">No Project</option>
+                        <t t-foreach="state.projects || []" t-as="proj" t-key="proj.id">
+                            <option t-att-value="proj.id"
+                                    t-att-selected="this.isModalProjectSelected(proj.id)"
+                                    t-esc="proj.name"/>
+                        </t>
+                    </select>
+                </div>
+
+                <div class="tt-task-search-wrap">
+                    <i class="fa fa-search tt-task-control-icon"/>
+                    <input type="text"
+                           class="tt-task-search-input"
+                           placeholder="Search task or #ID..."
+                           t-att-value="state.modalTaskSearch"
+                           t-on-input="onModalTaskSearchInput"/>
+                    <t t-if="state.modalTaskSearch">
+                        <button type="button"
+                                class="tt-attendee-search-clear"
+                                t-on-click="clearModalTaskSearch"
+                                title="Clear task search">
+                            <i class="fa fa-times"/>
+                        </button>
+                    </t>
+                </div>
+            </div>
+
+            <!-- Inline Quick Create Task Card -->
+            <div t-if="state.showQuickCreateTask" class="tt-quick-task-card">
+                <div class="tt-quick-task-header">
+                    <span><i class="fa fa-plus-circle text-primary me-1"/> Create &amp; Link New Task</span>
+                </div>
+                <div class="tt-quick-task-grid">
+                    <div class="tt-quick-task-field tt-quick-full">
+                        <label class="tt-quick-label">Task Title *</label>
+                        <input type="text"
+                               class="tt-quick-input"
+                               placeholder="e.g. Finalize layout revisions"
+                               t-model="state.quickNewTask.name"/>
+                    </div>
+                    <div class="tt-quick-task-field">
+                        <label class="tt-quick-label">Project</label>
+                        <select class="tt-quick-input" t-on-change="onQuickTaskProjectChange">
+                            <option value="" t-att-selected="!state.quickNewTask.project_id">No Project</option>
+                            <t t-foreach="state.projects || []" t-as="proj" t-key="proj.id">
+                                <option t-att-value="proj.id"
+                                        t-att-selected="this.isQuickTaskProjectSelected(proj.id)"
+                                        t-esc="proj.name"/>
+                            </t>
+                        </select>
+                    </div>
+                    <div class="tt-quick-task-field">
+                        <label class="tt-quick-label">Department</label>
+                        <select class="tt-quick-input" t-model="state.quickNewTask.department_id">
+                            <option value="">Select department...</option>
+                            <t t-foreach="state.departments || []" t-as="dept" t-key="dept.id">
+                                <option t-att-value="dept.id" t-esc="dept.name"/>
+                            </t>
+                        </select>
+                    </div>
+                    <div class="tt-quick-task-field">
+                        <label class="tt-quick-label">Deadline</label>
+                        <input type="date" class="tt-quick-input" t-model="state.quickNewTask.date_deadline"/>
+                    </div>
+                    <div class="tt-quick-task-field">
+                        <label class="tt-quick-label">Assignee</label>
+                        <select class="tt-quick-input" t-model="state.quickNewTask.user_id">
+                            <t t-foreach="state.users || []" t-as="u" t-key="u.id">
+                                <option t-att-value="u.id" t-esc="u.name"/>
+                            </t>
+                        </select>
+                    </div>
+                </div>
+                <div class="tt-quick-task-actions">
+                    <button type="button" class="tt-task-footer-clear" t-on-click="closeQuickCreateTask">Cancel</button>
+                    <button type="button"
+                            class="tt-task-footer-done"
+                            t-att-disabled="state.quickCreateTaskSaving"
+                            t-on-click="saveQuickCreateTask">
+                        <i t-if="state.quickCreateTaskSaving" class="fa fa-spinner fa-spin me-1"/>
+                        <i t-else="" class="fa fa-check me-1"/>
+                        Create &amp; Link
+                    </button>
+                </div>
+            </div>
+
+            <div class="tt-task-dropdown-wrap">
+                <div class="tt-form-control tt-task-dropdown-trigger"
+                     t-att-class="{'open': state.showTaskDropdown}"
+                     t-on-click="toggleTaskDropdown">
+                    <div class="tt-task-trigger-content" t-att-class="{'multi': this.isMultiTaskModal()}">
+                        <t t-if="this.isMultiTaskModal()">
+                            <t t-set="selectedTasks" t-value="this.getSelectedModalTasksList()"/>
+                            <t t-if="selectedTasks.length > 0">
+                                <div class="tt-task-chips-wrap">
+                                    <t t-foreach="selectedTasks" t-as="sel" t-key="sel.id">
+                                        <span class="tt-task-chip" t-att-title="sel.name">
+                                            <span t-if="sel.project_name" class="tt-task-chip-proj" t-esc="sel.project_name"/>
+                                            <span class="tt-task-chip-id" t-esc="'#' + sel.id"/>
+                                            <span class="tt-task-chip-title" t-esc="this.getTaskDisplayTitle(sel)"/>
+                                            <button type="button"
+                                                    class="tt-task-chip-remove"
+                                                    t-on-click.stop="() => this.removeSelectedModalTask(sel.id)"
+                                                    title="Remove task">
+                                                <i class="fa fa-times"/>
+                                            </button>
+                                        </span>
+                                    </t>
+                                </div>
+                            </t>
+                            <t t-else="">
+                                <span class="text-muted">Select one or more tasks...</span>
+                            </t>
+                        </t>
+                        <t t-else="">
+                            <t t-set="selectedTask" t-value="this.getSelectedModalTaskDisplay()"/>
+                            <t t-if="selectedTask">
+                                <span t-if="selectedTask.project_name"
+                                      class="tt-task-trigger-proj"
+                                      t-esc="selectedTask.project_name"/>
+                                <span class="tt-task-trigger-id" t-esc="'#' + selectedTask.id"/>
+                                <span class="tt-task-trigger-title"
+                                      t-att-title="selectedTask.name"
+                                      t-esc="this.getTaskDisplayTitle(selectedTask)"/>
+                            </t>
+                            <t t-else="">
+                                <span class="text-muted">Select a task...</span>
+                            </t>
+                        </t>
+                    </div>
+                    <div class="tt-task-trigger-icons">
+                        <i t-if="state.modalTasksLoading" class="fa fa-spinner fa-spin text-primary"/>
+                        <i class="fa fa-chevron-down tt-task-trigger-caret"
+                           t-att-class="{'open': state.showTaskDropdown}"/>
+                    </div>
+                </div>
+
+                <div t-if="state.showTaskDropdown"
+                     class="tt-task-dropdown-menu"
+                     t-att-class="{'tt-task-dropdown-menu-up': this.isMultiTaskModal()}">
+                    <t t-set="taskGroups" t-value="this.getGroupedModalTasks()"/>
+                    <t t-if="taskGroups.length === 0">
+                        <div class="tt-task-dropdown-empty text-muted">
+                            <t t-esc="state.modalTasksLoading ? 'Searching tasks...' : 'No matching tasks found'"/>
+                        </div>
+                    </t>
+                    <t t-foreach="taskGroups" t-as="grp" t-key="grp.key">
+                        <div class="tt-task-group-header">
+                            <span class="tt-task-group-name">
+                                <i class="fa fa-folder-open-o me-1"/>
+                                <t t-esc="grp.project_name"/>
+                            </span>
+                            <span class="tt-task-group-count" t-esc="grp.tasks.length"/>
+                        </div>
+                        <t t-foreach="grp.tasks" t-as="tsk" t-key="tsk.id">
+                            <div class="tt-task-option-item"
+                                 t-att-class="{'selected': this.isModalTaskSelected(tsk.id)}"
+                                 t-att-title="tsk.name"
+                                 t-on-click="() => this.selectModalTask(tsk)">
+                                <i t-if="this.isMultiTaskModal()"
+                                   class="fa tt-task-option-checkbox"
+                                   t-att-class="this.isModalTaskSelected(tsk.id) ? 'fa-check-square text-primary' : 'fa-square-o text-muted'"/>
+                                <span class="tt-task-option-id" t-esc="'#' + tsk.id"/>
+                                <span class="tt-task-option-title" t-esc="this.getTaskDisplayTitle(tsk)"/>
+                                <i t-if="!this.isMultiTaskModal() &amp;&amp; this.isModalTaskSelected(tsk.id)" class="fa fa-check tt-task-option-check"/>
+                            </div>
+                        </t>
+                    </t>
+                    <div t-if="this.isMultiTaskModal()" class="tt-task-dropdown-footer">
+                        <span class="small text-muted">
+                            <t t-esc="(state.newMOM.task_ids || []).length"/> selected
+                        </span>
+                        <div class="d-flex align-items-center gap-2">
+                            <button t-if="(state.newMOM.task_ids || []).length > 0"
+                                    type="button"
+                                    class="tt-task-footer-clear"
+                                    t-on-click="clearSelectedModalTasks">
+                                Clear
+                            </button>
+                            <button type="button"
+                                    class="tt-task-footer-done"
+                                    t-on-click="closeTaskDropdown">
+                                Done
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
     </t>
 
 </templates>

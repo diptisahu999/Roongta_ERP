@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 import pytz
 import logging
 
@@ -14,7 +14,14 @@ class ProjectTaskMOM(models.Model):
     _order = 'date desc, id desc'
 
     name = fields.Char(string='Meeting Subject / Title', required=True)
-    task_id = fields.Many2one('project.task', string='Task', ondelete='cascade', required=True)
+    task_id = fields.Many2one('project.task', string='Primary Task', ondelete='set null', required=False)
+    task_ids = fields.Many2many(
+        'project.task',
+        'project_task_mom_task_rel',
+        'mom_id',
+        'task_id',
+        string='Linked Tasks',
+    )
     project_id = fields.Many2one('project.project', string='Project', related='task_id.project_id', store=True, readonly=True)
     department_id = fields.Many2one('hr.department', string='Department', related='task_id.department_id', store=True, readonly=True)
     date = fields.Datetime(string='Meeting Date & Time', default=fields.Datetime.now, required=True)
@@ -23,6 +30,43 @@ class ProjectTaskMOM(models.Model):
     decisions = fields.Text(string='Decisions Taken')
     action_items = fields.Text(string='Action Items')
     created_by = fields.Many2one('res.users', string='Created By', default=lambda self: self.env.user)
+
+    def init(self):
+        super().init()
+        self.env.cr.execute("""
+            INSERT INTO project_task_mom_task_rel (mom_id, task_id)
+            SELECT m.id, m.task_id
+            FROM project_task_mom m
+            WHERE m.task_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM project_task_mom_task_rel r
+                  WHERE r.mom_id = m.id AND r.task_id = m.task_id
+              )
+        """)
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        records = super().create(vals_list)
+        for rec in records:
+            if rec.task_ids and not rec.task_id:
+                rec.with_context(_syncing_mom_tasks=True).write({'task_id': rec.task_ids[0].id})
+            elif rec.task_id and rec.task_id not in rec.task_ids:
+                rec.with_context(_syncing_mom_tasks=True).write({'task_ids': [(4, rec.task_id.id)]})
+        return records
+
+    def write(self, vals):
+        res = super().write(vals)
+        if not self.env.context.get('_syncing_mom_tasks'):
+            if 'task_ids' in vals and 'task_id' not in vals:
+                for rec in self:
+                    first_task = rec.task_ids[:1]
+                    if rec.task_id != first_task:
+                        rec.with_context(_syncing_mom_tasks=True).write({'task_id': first_task.id if first_task else False})
+            elif 'task_id' in vals and 'task_ids' not in vals:
+                for rec in self:
+                    if rec.task_id and rec.task_id not in rec.task_ids:
+                        rec.with_context(_syncing_mom_tasks=True).write({'task_ids': [(4, rec.task_id.id)]})
+        return res
 
 
 class ProjectTaskBlocker(models.Model):
@@ -60,7 +104,13 @@ class ProjectTaskBlocker(models.Model):
 class ProjectTask(models.Model):
     _inherit = 'project.task'
 
-    mom_ids = fields.One2many('project.task.mom', 'task_id', string='Minutes of Meeting')
+    mom_ids = fields.Many2many(
+        'project.task.mom',
+        'project_task_mom_task_rel',
+        'task_id',
+        'mom_id',
+        string='Minutes of Meeting',
+    )
     mom_count = fields.Integer(string='MOM Count', compute='_compute_mom_blocker_counts', store=False)
 
     blocker_ids = fields.One2many('project.task.blocker', 'task_id', string='Blockers')
@@ -79,9 +129,10 @@ class ProjectTask(models.Model):
             'type': 'ir.actions.act_window',
             'res_model': 'project.task.mom',
             'view_mode': 'list,form',
-            'domain': [('task_id', '=', self.id)],
+            'domain': ['|', ('task_ids', 'in', [self.id]), ('task_id', '=', self.id)],
             'context': {
                 'default_task_id': self.id,
+                'default_task_ids': [(6, 0, [self.id])],
             },
         }
 
@@ -99,25 +150,12 @@ class ProjectTask(models.Model):
         }
 
     @api.model
-    def get_task_tracking_dashboard_data(self, filters=None):
-        """Fetch unified data for the 3 Dedicated Tiles: MOM, Blockers, and Timeline."""
-        if filters is None:
-            filters = {}
-
-        today = fields.Date.context_today(self)
+    def _get_accessible_task_domain(self):
+        """Return base task domain scoped by the current user's role."""
         uid = self.env.uid
-
-        # Timezone setup
-        user_tz_name = self.env.user.tz or 'Asia/Kolkata'
-        try:
-            user_tz = pytz.timezone(user_tz_name)
-        except Exception:
-            user_tz = pytz.timezone('Asia/Kolkata')
-
-        # Base role scoping
         is_admin = bool(
-            self.env.su or 
-            self.env.user.has_group('base.group_system') or 
+            self.env.su or
+            self.env.user.has_group('base.group_system') or
             self.env.user.has_group('project.group_project_manager')
         )
         is_manager = self.env.user.has_group('custom_project.group_project_manager_custom')
@@ -143,6 +181,130 @@ class ProjectTask(models.Model):
                     ('user_ids', 'in', [uid]),
                     ('create_uid', '=', uid),
                 ])
+        return task_domain, is_admin, is_manager, managed_project_ids
+
+    @api.model
+    def _format_tasks_simple(self, tasks):
+        """Format task records with project info for modal dropdown grouping."""
+        return [
+            {
+                'id': t.id,
+                'name': f"#{t.id} - {t.name}",
+                'title': t.name or '',
+                'project_id': t.project_id.id if t.project_id else False,
+                'project_name': t.project_id.name if t.project_id else 'No Project',
+            }
+            for t in tasks
+        ]
+
+    @api.model
+    def search_modal_tasks(self, project_id=None, search_term='', limit=300):
+        """Search accessible tasks filtered by project and search term for MOM/Blocker modals."""
+        task_domain, _, _, _ = self._get_accessible_task_domain()
+
+        if project_id and project_id != 'all':
+            if project_id == 'none':
+                task_domain.append(('project_id', '=', False))
+            else:
+                try:
+                    task_domain.append(('project_id', '=', int(project_id)))
+                except (ValueError, TypeError):
+                    pass
+
+        term = (search_term or '').strip()
+        if term:
+            clean_id = term[1:].strip() if term.startswith('#') else term
+            if clean_id.isdigit():
+                task_domain.extend([
+                    '|', '|',
+                    ('id', '=', int(clean_id)),
+                    ('name', 'ilike', term),
+                    ('project_id.name', 'ilike', term),
+                ])
+            else:
+                task_domain.extend([
+                    '|',
+                    ('name', 'ilike', term),
+                    ('project_id.name', 'ilike', term),
+                ])
+
+        tasks = self.search(
+            task_domain,
+            order='project_id asc, date_deadline asc, create_date desc',
+            limit=min(max(int(limit or 300), 1), 500),
+        )
+        return self._format_tasks_simple(tasks)
+
+    @api.model
+    def quick_create_modal_task(self, vals):
+        """Create a new project.task from the MOM/Blocker modal and return its formatted summary."""
+        vals = dict(vals or {})
+        name = (vals.get('name') or '').strip()
+        if not name:
+            raise UserError(_("Please enter a task title."))
+
+        project_id = vals.get('project_id')
+        proj_rec = False
+        if project_id and project_id not in ('all', 'none', 'false', False):
+            try:
+                proj_rec = self.env['project.project'].browse(int(project_id))
+                if not proj_rec.exists():
+                    proj_rec = False
+            except (ValueError, TypeError):
+                proj_rec = False
+
+        dept_id = vals.get('department_id')
+        if dept_id:
+            try:
+                dept_id = int(dept_id)
+            except (ValueError, TypeError):
+                dept_id = False
+        elif proj_rec and getattr(proj_rec, 'department_id', False):
+            dept_id = proj_rec.department_id.id
+
+        deadline = vals.get('date_deadline') or fields.Date.to_string(
+            fields.Date.context_today(self) + timedelta(days=3)
+        )
+
+        assignee_id = vals.get('user_id')
+        if assignee_id:
+            try:
+                user_ids = [(6, 0, [int(assignee_id)])]
+            except (ValueError, TypeError):
+                user_ids = [(6, 0, [self.env.uid])]
+        else:
+            user_ids = [(6, 0, [self.env.uid])]
+
+        create_vals = {
+            'name': name,
+            'project_id': proj_rec.id if proj_rec else False,
+            'date_deadline': deadline,
+            'user_ids': user_ids,
+        }
+        if dept_id:
+            create_vals['department_id'] = dept_id
+
+        task = self.create(create_vals)
+        return self._format_tasks_simple(task)[0]
+
+    @api.model
+    def get_task_tracking_dashboard_data(self, filters=None):
+        """Fetch unified data for the 3 Dedicated Tiles: MOM, Blockers, and Timeline."""
+        if filters is None:
+            filters = {}
+
+        today = fields.Date.context_today(self)
+        uid = self.env.uid
+
+        # Timezone setup
+        user_tz_name = self.env.user.tz or 'Asia/Kolkata'
+        try:
+            user_tz = pytz.timezone(user_tz_name)
+        except Exception:
+            user_tz = pytz.timezone('Asia/Kolkata')
+
+        # Base role scoping
+        task_domain, is_admin, is_manager, managed_project_ids = self._get_accessible_task_domain()
 
         # Filter: Department
         dept_filter = filters.get('department_id')
@@ -176,19 +338,37 @@ class ProjectTask(models.Model):
                 base_sub_domain.extend(['|', ('task_id.user_ids', 'in', [uid]), ('task_id.create_uid', '=', uid)])
 
         # ═══ 1. TILE 1: MOM (Minutes of Meeting) ═══
-        mom_domain = list(base_sub_domain)
+        mom_domain = []
+        if not is_admin:
+            if is_manager and managed_project_ids:
+                mom_domain.extend([
+                    '|', '|', '|',
+                    ('task_ids.user_ids', 'in', [uid]),
+                    ('task_ids.create_uid', '=', uid),
+                    ('task_ids.project_id', 'in', managed_project_ids),
+                    ('project_id', 'in', managed_project_ids),
+                ])
+            else:
+                mom_domain.extend([
+                    '|', '|',
+                    ('task_ids.user_ids', 'in', [uid]),
+                    ('task_ids.create_uid', '=', uid),
+                    ('task_id.user_ids', 'in', [uid]),
+                ])
         if dept_filter and dept_filter != 'all':
             try:
-                mom_domain.append(('department_id', '=', int(dept_filter)))
+                did = int(dept_filter)
+                mom_domain.extend(['|', ('task_ids.department_id', '=', did), ('department_id', '=', did)])
             except (ValueError, TypeError):
                 pass
         if proj_filter and proj_filter != 'all':
             try:
-                mom_domain.append(('project_id', '=', int(proj_filter)))
+                pid = int(proj_filter)
+                mom_domain.extend(['|', ('task_ids.project_id', '=', pid), ('project_id', '=', pid)])
             except (ValueError, TypeError):
                 pass
         if search_term:
-            mom_domain.extend(['|', ('name', 'ilike', search_term), ('task_id.name', 'ilike', search_term)])
+            mom_domain.extend(['|', '|', ('name', 'ilike', search_term), ('task_ids.name', 'ilike', search_term), ('task_id.name', 'ilike', search_term)])
 
         moms = self.env['project.task.mom'].search(mom_domain, order='date desc', limit=50)
         mom_list = []
@@ -201,14 +381,28 @@ class ProjectTask(models.Model):
                 dt_formatted = local_dt.strftime('%d %b %Y, %I:%M %p')
                 dt_iso = local_dt.strftime('%Y-%m-%dT%H:%M')
 
+            linked_tasks = m.task_ids or m.task_id
+            tasks_payload = self._format_tasks_simple(linked_tasks)
+            proj_names = []
+            dept_names = []
+            for t in linked_tasks:
+                pn = t.project_id.name if t.project_id else 'General'
+                dn = t.department_id.name if t.department_id else 'General'
+                if pn not in proj_names:
+                    proj_names.append(pn)
+                if dn not in dept_names:
+                    dept_names.append(dn)
+
             attendees = [{'id': u.id, 'name': u.name} for u in m.attendee_ids]
             mom_list.append({
                 'id': m.id,
                 'name': m.name,
-                'task_id': m.task_id.id,
-                'task_name': m.task_id.name,
-                'project_name': m.project_id.name or 'General',
-                'dept_name': m.department_id.name or 'General',
+                'task_id': linked_tasks[0].id if linked_tasks else False,
+                'task_name': linked_tasks[0].name if linked_tasks else '',
+                'task_ids': linked_tasks.ids,
+                'tasks': tasks_payload,
+                'project_name': ', '.join(proj_names) if proj_names else (m.project_id.name or 'General'),
+                'dept_name': ', '.join(dept_names) if dept_names else (m.department_id.name or 'General'),
                 'date': dt_formatted,
                 'date_iso': dt_iso,
                 'attendees': attendees,
@@ -354,11 +548,15 @@ class ProjectTask(models.Model):
         # Filter lists for dropdowns
         all_depts = self.env['hr.department'].search_read([], ['id', 'name'], order='name asc')
         if is_admin:
-            all_projs = self.env['project.project'].search_read([('active', '=', True)], ['id', 'name'], order='name asc')
+            all_projs = self.env['project.project'].search_read([('active', '=', True)], ['id', 'name', 'department_id'], order='name asc')
         elif is_manager and managed_project_ids:
-            all_projs = self.env['project.project'].sudo().search_read([('id', 'in', managed_project_ids), ('active', '=', True)], ['id', 'name'], order='name asc')
+            all_projs = self.env['project.project'].sudo().search_read([('id', 'in', managed_project_ids), ('active', '=', True)], ['id', 'name', 'department_id'], order='name asc')
         else:
-            all_projs = self.env['project.project'].search_read([('active', '=', True)], ['id', 'name'], order='name asc')
+            all_projs = self.env['project.project'].search_read([('active', '=', True)], ['id', 'name', 'department_id'], order='name asc')
+
+        for p in all_projs:
+            dep = p.get('department_id')
+            p['department_id'] = dep[0] if isinstance(dep, (list, tuple)) and dep else False
 
         all_users = self.env['res.users'].search_read([('share', '=', False)], ['id', 'name'], order='name asc')
 
@@ -376,7 +574,8 @@ class ProjectTask(models.Model):
             'departments': all_depts,
             'projects': all_projs,
             'users': all_users,
-            'tasks_simple': [{'id': t.id, 'name': f"#{t.id} - {t.name}"} for t in tasks[:100]],
+            'current_user_id': uid,
+            'tasks_simple': self._format_tasks_simple(tasks[:100]),
         }
 
     @api.model
@@ -399,6 +598,23 @@ class ProjectTask(models.Model):
                 prepared['date'] = fields.Datetime.to_string(utc_dt)
             except Exception:
                 prepared['date'] = dt_str
+
+        raw_task_ids = prepared.get('task_ids')
+        if isinstance(raw_task_ids, list) and raw_task_ids and isinstance(raw_task_ids[0], int):
+            prepared['task_ids'] = [(6, 0, raw_task_ids)]
+            if not prepared.get('task_id'):
+                prepared['task_id'] = raw_task_ids[0]
+        elif isinstance(raw_task_ids, list) and raw_task_ids and isinstance(raw_task_ids[0], (list, tuple)):
+            for cmd in raw_task_ids:
+                if len(cmd) >= 3 and cmd[0] == 6:
+                    if cmd[2] and not prepared.get('task_id'):
+                        prepared['task_id'] = cmd[2][0]
+                    elif not cmd[2]:
+                        prepared['task_id'] = False
+                    break
+        elif prepared.get('task_id') and 'task_ids' not in prepared:
+            prepared['task_ids'] = [(6, 0, [int(prepared['task_id'])])]
+
         return prepared
 
     @api.model
