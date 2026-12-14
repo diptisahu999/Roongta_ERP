@@ -21,6 +21,12 @@
     -webkit-overflow-scrolling: touch;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     color: #1e293b;
+    box-sizing: border-box;
+}
+
+.tt-dashboard-container *,
+.tt-modal-backdrop * {
+    box-sizing: border-box;
 }
 
 .tt-dashboard-wrapper {
@@ -423,7 +429,7 @@
 
 .tt-cards-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
     gap: 16px;
 }
 
@@ -434,6 +440,8 @@
     border-radius: 10px;
     padding: 16px;
     transition: all 0.2s ease;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .tt-mom-card:hover {
@@ -445,13 +453,27 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
     margin-bottom: 10px;
 }
 
 .tt-card-badges {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.tt-card-top-actions {
+    flex-shrink: 0;
+    margin-left: auto;
+}
+
+.tt-tile-header-actions {
+    flex-wrap: wrap;
 }
 
 .tt-tag-badge {
@@ -461,6 +483,8 @@
     font-size: 11px;
     font-weight: 600;
     border-radius: 4px;
+    max-width: 100%;
+    word-break: break-word;
 }
 
 .tt-dept-badge {
@@ -469,11 +493,14 @@
     color: #475569;
     font-size: 11px;
     border-radius: 4px;
+    max-width: 100%;
+    word-break: break-word;
 }
 
 .tt-date-text {
     font-size: 11px;
     color: #94a3b8;
+    white-space: nowrap;
 }
 
 .tt-mom-subject {
@@ -481,11 +508,14 @@
     font-weight: 700;
     color: #0f172a;
     margin: 0 0 8px 0;
+    overflow-wrap: anywhere;
 }
 
 .tt-linked-task {
     display: inline-flex;
     align-items: center;
+    max-width: 100%;
+    min-width: 0;
     background: #ffffff;
     border: 1px solid #e2e8f0;
     padding: 4px 10px;
@@ -505,6 +535,7 @@
 
 .tt-task-link-name {
     max-width: 260px;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -512,7 +543,8 @@
 
 .tt-attendees-wrap {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
+    flex-wrap: wrap;
     gap: 6px;
     margin-bottom: 12px;
 }
@@ -521,6 +553,8 @@
     font-size: 11px;
     color: #64748b;
     font-weight: 500;
+    line-height: 22px;
+    flex-shrink: 0;
 }
 
 .tt-attendee-pills {
@@ -589,6 +623,8 @@
     padding: 16px;
     transition: all 0.2s ease;
     box-shadow: 0 1px 3px rgba(239, 68, 68, 0.05);
+    min-width: 0;
+    max-width: 100%;
 }
 
 .tt-blocker-card.resolved {
@@ -641,18 +677,22 @@
     font-weight: 700;
     color: #0f172a;
     margin: 8px 0;
+    overflow-wrap: anywhere;
 }
 
 .tt-proj-sub {
     font-size: 11px;
     color: #64748b;
     margin-left: 4px;
+    flex-shrink: 0;
 }
 
 .tt-blocker-meta-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
     font-size: 12px;
     color: #64748b;
     margin-bottom: 12px;
@@ -726,6 +766,7 @@
 /* Timeline Table */
 .tt-timeline-wrapper {
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
 }
 
 .tt-timeline-table {
@@ -1585,4 +1626,326 @@
 .tt-card-action-btn.tt-btn-edit:hover {
     color: #2563eb !important;
     background: #dbeafe;
+}
+
+/* =========================================================
+   MOBILE & TABLET RESPONSIVE STYLES
+   ========================================================= */
+@media (max-width: 768px) {
+    .tt-dashboard-wrapper {
+        padding: 12px 10px 84px 10px;
+    }
+
+    /* 1. Executive Header */
+    .tt-header-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 12px;
+        margin-bottom: 16px;
+    }
+
+    .tt-title {
+        font-size: 20px;
+        line-height: 1.25;
+    }
+
+    .tt-subtitle {
+        font-size: 12px;
+        line-height: 1.4;
+    }
+
+    .tt-header-right {
+        width: 100%;
+        gap: 8px;
+    }
+
+    .tt-header-right .tt-btn {
+        flex: 1 1 0;
+        height: 36px;
+        padding: 0 12px;
+        font-size: 12.5px;
+        white-space: nowrap;
+    }
+
+    /* 2. Metrics Grid */
+    .tt-metrics-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 16px;
+    }
+
+    .tt-stat-card {
+        padding: 12px;
+        gap: 10px;
+        min-width: 0;
+    }
+
+    .tt-stat-card:last-child:nth-child(odd) {
+        grid-column: 1 / -1;
+    }
+
+    .tt-stat-icon-wrap {
+        width: 36px;
+        height: 36px;
+        font-size: 15px;
+    }
+
+    .tt-stat-info {
+        min-width: 0;
+    }
+
+    .tt-stat-label {
+        font-size: 11px;
+    }
+
+    .tt-stat-number {
+        font-size: 18px;
+    }
+
+    /* 3. Navigation & Filters Bar */
+    .tt-nav-filter-bar {
+        flex-direction: column;
+        align-items: stretch;
+        padding: 10px 12px;
+        margin-bottom: 16px;
+        gap: 10px;
+    }
+
+    .tt-tile-tabs {
+        width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        flex-wrap: nowrap;
+        scrollbar-width: none;
+        padding-bottom: 2px;
+    }
+
+    .tt-tile-tabs::-webkit-scrollbar {
+        display: none;
+    }
+
+    .tt-tile-tab-btn {
+        flex-shrink: 0;
+        white-space: nowrap;
+        height: 32px;
+        padding: 0 12px;
+        font-size: 12.5px;
+    }
+
+    .tt-filters-right {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+    }
+
+    .tt-filter-select-wrap {
+        width: 100%;
+        min-width: 0;
+    }
+
+    .tt-filter-select {
+        width: 100%;
+        min-width: 0;
+        padding: 0 10px 0 28px;
+        font-size: 12.5px;
+        text-overflow: ellipsis;
+    }
+
+    .tt-search-wrap {
+        grid-column: 1 / -1;
+        width: 100%;
+    }
+
+    .tt-search-input,
+    .tt-search-input:focus {
+        width: 100%;
+        font-size: 13px;
+    }
+
+    /* 4. Tile Sections & Cards */
+    .tt-tile-section {
+        padding: 14px 12px;
+        border-radius: 12px;
+        margin-bottom: 16px;
+    }
+
+    .tt-tile-header {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+        margin-bottom: 14px;
+        padding-bottom: 12px;
+    }
+
+    .tt-tile-title-wrap {
+        align-items: flex-start;
+        gap: 10px;
+    }
+
+    .tt-tile-icon-box {
+        width: 34px;
+        height: 34px;
+        font-size: 14px;
+    }
+
+    .tt-tile-title {
+        font-size: 16px;
+    }
+
+    .tt-tile-subtitle {
+        display: block;
+        font-size: 11.5px;
+        line-height: 1.35;
+    }
+
+    .tt-tile-action-btn {
+        justify-content: center;
+        height: 34px;
+        font-size: 12.5px;
+    }
+
+    .tt-tile-header > .tt-tile-action-btn {
+        width: 100%;
+    }
+
+    .tt-tile-header-actions {
+        width: 100%;
+        justify-content: space-between;
+    }
+
+    .tt-tile-header-actions .tt-status-filter-pills {
+        flex: 1 1 auto;
+    }
+
+    .tt-tile-header-actions .tt-status-pill {
+        flex: 1 1 0;
+        text-align: center;
+    }
+
+    .tt-cards-grid {
+        grid-template-columns: 1fr;
+        gap: 12px;
+    }
+
+    .tt-mom-card,
+    .tt-blocker-card {
+        padding: 12px;
+        border-radius: 10px;
+    }
+
+    .tt-card-top {
+        align-items: flex-start;
+        gap: 6px 8px;
+        margin-bottom: 8px;
+    }
+
+    .tt-card-action-btn {
+        min-width: 28px;
+        min-height: 28px;
+        padding: 4px;
+    }
+
+    .tt-mom-subject,
+    .tt-blocker-name {
+        font-size: 14.5px;
+        line-height: 1.35;
+    }
+
+    .tt-linked-task {
+        padding: 5px 10px;
+    }
+
+    .tt-task-link-name {
+        max-width: 100%;
+    }
+
+    .tt-attendees-wrap {
+        margin-bottom: 10px;
+    }
+
+    .tt-accordion-toggle {
+        padding: 4px 0;
+    }
+
+    .tt-timeline-table {
+        min-width: 660px;
+    }
+
+    /* 5. Modals */
+    .tt-modal-backdrop {
+        padding: 10px;
+    }
+
+    .tt-modal-card {
+        max-height: 92vh;
+    }
+
+    .tt-modal-header {
+        padding: 14px 16px;
+    }
+
+    .tt-modal-header h4 {
+        font-size: 15px;
+    }
+
+    .tt-modal-body {
+        padding: 14px 16px;
+        gap: 12px;
+    }
+
+    .tt-modal-footer {
+        padding: 12px 16px;
+    }
+
+    .tt-modal-footer .tt-btn {
+        flex: 1 1 0;
+    }
+
+    .tt-attendee-header-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 6px;
+    }
+
+    .tt-task-controls-wrap {
+        min-width: 0;
+        width: 100%;
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .tt-task-project-wrap,
+    .tt-task-search-wrap {
+        min-width: 0;
+        width: 100%;
+    }
+
+    .tt-task-chip-title {
+        max-width: 130px;
+    }
+}
+
+@media (max-width: 480px) {
+    .tt-card-top-actions {
+        width: 100%;
+        margin-left: 0;
+    }
+
+    .tt-card-top-actions > :first-child {
+        margin-right: auto;
+    }
+
+    .tt-quick-task-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .tt-tile-header-actions {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .tt-tile-header-actions .tt-tile-action-btn {
+        width: 100%;
+    }
 }

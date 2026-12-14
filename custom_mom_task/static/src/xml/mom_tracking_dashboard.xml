@@ -190,7 +190,7 @@
                                             <span class="tt-tag-badge" t-esc="m.project_name"/>
                                             <span class="tt-dept-badge" t-esc="m.dept_name"/>
                                         </div>
-                                        <div class="d-flex align-items-center gap-2">
+                                        <div class="tt-card-top-actions d-flex align-items-center gap-2">
                                             <span class="tt-date-text" t-esc="m.date"/>
                                             <button type="button" class="tt-card-action-btn tt-btn-edit" t-on-click.stop="() => this.openEditMOMModal(m)" title="Edit Minutes of Meeting">
                                                 <i class="fa fa-pencil"/>
@@ -269,7 +269,7 @@
                                 </div>
                             </div>
 
-                            <div class="d-flex align-items-center gap-2">
+                            <div class="tt-tile-header-actions d-flex align-items-center gap-2">
                                 <div class="tt-status-filter-pills">
                                     <button type="button" class="tt-status-pill" t-att-class="{'active': state.filters.blocker_status === 'all'}" t-on-click="() => this.onBlockerStatusChange('all')">All</button>
                                     <button type="button" class="tt-status-pill text-danger" t-att-class="{'active': state.filters.blocker_status === 'active'}" t-on-click="() => this.onBlockerStatusChange('active')">Active</button>
@@ -294,7 +294,7 @@
                             <t t-foreach="this.getFilteredBlockers()" t-as="b" t-key="b.id">
                                 <div class="tt-blocker-card" t-att-class="{'resolved': b.status === 'resolved'}">
                                     <div class="tt-card-top">
-                                        <div class="d-flex align-items-center gap-2">
+                                        <div class="tt-card-badges">
                                             <!-- Severity Badge -->
                                             <span t-attf-class="tt-severity-badge tt-sev-#{b.severity}">
                                                 <i class="fa fa-circle me-1" style="font-size: 8px;"/>
@@ -303,7 +303,7 @@
                                             <span class="tt-cat-badge" t-esc="b.category_label"/>
                                         </div>
 
-                                        <div class="d-flex align-items-center gap-2">
+                                        <div class="tt-card-top-actions d-flex align-items-center gap-2">
                                             <!-- Status Badge -->
                                             <t t-if="b.status === 'active'">
                                                 <span class="tt-aging-badge" title="Days this task has been blocked">
