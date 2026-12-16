@@ -1,0 +1,11 @@
+
+MOM_AI_PROVIDER=anthropic
+MOM_AI_BASE_URL=https://api-router.opustokens.workers.dev
+MOM_AI_API_KEY=sk-hG6rK85ZD0oup3pl7yuFJXsnjgD6tcLX8LMJrpEKmVoIGcuY
+MOM_AI_MODEL=claude-sonnet-5
+
+# Sarvam AI Live Streaming STT (add your key below to enable Sarvam instead of browser STT)
+SARVAM_API_KEY=sk_y9hlizu1_XfoLShmOCGIj5LeycO1MkOgC
+SARVAM_STT_MODEL=saaras:v4
+SARVAM_STT_LANGUAGE=unknown
+SARVAM_STT_MODE=transcribe
