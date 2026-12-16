@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_project_task_mom_form_ai_polish" model="ir.ui.view">
+        <field name="name">project.task.mom.form.inherit.ai_polish</field>
+        <field name="model">project.task.mom</field>
+        <field name="inherit_id" ref="custom_mom_task.view_project_task_mom_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//sheet" position="before">
+                <header>
+                    <button name="action_ai_polish_all"
+                            type="object"
+                            string="Polish MOM with AI"
+                            class="btn-primary"/>
+                </header>
+            </xpath>
+        </field>
+    </record>
+</odoo>

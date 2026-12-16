@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+
+    <t t-inherit="custom_mom_task.MOMTrackingDashboard"
+       t-inherit-mode="extension">
+
+        <!-- AI Quick Fill (Write or Voice STT) at top of MOM modal body -->
+        <xpath expr="//input[@t-model='state.newMOM.name']/parent::div" position="before">
+            <t t-call="custom_mom_ai_polish.AIQuickFillBox"/>
+        </xpath>
+
+        <!-- Discussion Points / Notes Toolbar -->
+        <xpath expr="//textarea[@t-model='state.newMOM.key_discussion']/preceding-sibling::label[1]" position="replace">
+            <t t-call="custom_mom_ai_polish.FieldPolishToolbar">
+                <t t-set="fieldName" t-value="'key_discussion'"/>
+                <t t-set="fieldLabel" t-value="'Discussion Points / Notes'"/>
+                <t t-set="polishTitle" t-value="'Lightly polish Discussion Points with AI'"/>
+            </t>
+        </xpath>
+
+        <!-- Decisions Taken Toolbar -->
+        <xpath expr="//textarea[@t-model='state.newMOM.decisions']/preceding-sibling::label[1]" position="replace">
+            <t t-call="custom_mom_ai_polish.FieldPolishToolbar">
+                <t t-set="fieldName" t-value="'decisions'"/>
+                <t t-set="fieldLabel" t-value="'Decisions Taken'"/>
+                <t t-set="polishTitle" t-value="'Lightly polish Decisions Taken with AI'"/>
+            </t>
+        </xpath>
+
+        <!-- Action Items & Next Steps Toolbar -->
+        <xpath expr="//textarea[@t-model='state.newMOM.action_items']/preceding-sibling::label[1]" position="replace">
+            <t t-call="custom_mom_ai_polish.FieldPolishToolbar">
+                <t t-set="fieldName" t-value="'action_items'"/>
+                <t t-set="fieldLabel" t-value="'Action Items &amp; Next Steps'"/>
+                <t t-set="polishTitle" t-value="'Lightly polish Action Items with AI'"/>
+            </t>
+        </xpath>
+
+        <!-- Footer ONLY: Polish All Button -->
+        <xpath expr="//div[hasclass('tt-modal-footer')]//button[@t-on-click='closeNewMOMModal']" position="before">
+            <div class="tt-ai-footer-bar">
+                <button type="button"
+                        class="tt-ai-polish-all-btn"
+                        t-att-disabled="!!aiPolishState.polishingField || !hasAnyMOMText()"
+                        t-on-click="polishAllMOMFields"
+                        title="Polish Discussion, Decisions, and Action Items together">
+                    <i class="fa" t-att-class="aiPolishState.polishingField === 'all' ? 'fa-spinner fa-spin' : 'fa-magic'"/>
+                    <span t-esc="aiPolishState.polishingField === 'all' ? 'Polishing All...' : 'Polish All with AI'"/>
+                </button>
+            </div>
+        </xpath>
+
+    </t>
+
+</templates>

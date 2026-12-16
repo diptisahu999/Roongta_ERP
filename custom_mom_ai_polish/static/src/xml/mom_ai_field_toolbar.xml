@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+
+    <t t-name="custom_mom_ai_polish.FieldPolishToolbar">
+        <div class="tt-ai-label-row">
+            <label class="tt-form-label mb-0" t-esc="fieldLabel"/>
+            <div class="tt-ai-btn-group">
+                <button t-if="canUndoPolish(fieldName)"
+                        type="button"
+                        class="tt-ai-undo-btn"
+                        t-att-disabled="!!aiPolishState.polishingField"
+                        t-on-click="() => this.undoPolishField(fieldName)"
+                        title="Revert to your previous draft">
+                    <i class="fa fa-undo me-1"/> Undo
+                </button>
+                <button type="button"
+                        class="tt-ai-polish-btn"
+                        t-att-disabled="!!aiPolishState.polishingField || !(state.newMOM[fieldName] || '').trim()"
+                        t-on-click="() => this.polishSingleField(fieldName)"
+                        t-att-title="polishTitle">
+                    <i class="fa" t-att-class="aiPolishState.polishingField === fieldName || aiPolishState.polishingField === 'all' ? 'fa-spinner fa-spin' : 'fa-magic'"/>
+                    <span t-esc="aiPolishState.polishingField === fieldName ? 'Polishing...' : 'Polish with AI'"/>
+                </button>
+            </div>
+        </div>
+    </t>
+
+</templates>

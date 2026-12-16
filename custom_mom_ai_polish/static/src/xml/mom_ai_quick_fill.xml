@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+
+    <t t-name="custom_mom_ai_polish.AIQuickFillBox">
+        <div class="tt-ai-assistant-card" t-att-class="{'expanded': aiPolishState.showAssistantBox}">
+            <t t-if="!aiPolishState.showAssistantBox">
+                <div class="tt-ai-trigger-bar">
+                    <div class="tt-ai-trigger-info">
+                        <span class="tt-ai-sparkle-badge"><i class="fa fa-magic"/></span>
+                        <div>
+                            <div class="tt-ai-trigger-title">AI Quick Fill</div>
+                            <div class="tt-ai-trigger-sub">Write or speak meeting notes — AI fills all fields professionally</div>
+                        </div>
+                    </div>
+                    <div class="tt-ai-trigger-actions">
+                        <button type="button"
+                                class="tt-ai-polish-btn tt-ai-action-lg"
+                                t-att-disabled="!!aiPolishState.polishingField"
+                                t-on-click="openAIAssistantForWrite"
+                                title="Write a meeting description and let AI fill the fields">
+                            <i class="fa fa-pencil"/>
+                            <span>Write Notes</span>
+                        </button>
+                        <button type="button"
+                                class="tt-ai-voice-btn"
+                                t-att-disabled="!!aiPolishState.polishingField"
+                                t-on-click="toggleVoiceSTT"
+                                title="Speak via microphone (Speech-to-Text) and let AI fill the fields">
+                            <i class="fa fa-microphone"/>
+                            <span>Voice Entry</span>
+                        </button>
+                    </div>
+                </div>
+            </t>
+
+            <t t-else="">
+                <div class="tt-ai-assistant-header">
+                    <div class="tt-ai-trigger-info">
+                        <span class="tt-ai-sparkle-badge"><i class="fa fa-magic"/></span>
+                        <div>
+                            <div class="tt-ai-trigger-title">AI Meeting Entry (Write or Voice STT)</div>
+                            <div class="tt-ai-trigger-sub">Describe what was discussed, decided, and next steps — AI will logically organize &amp; fill fields</div>
+                        </div>
+                    </div>
+                    <button type="button"
+                            class="tt-ai-close-link"
+                            t-att-disabled="!!aiPolishState.polishingField"
+                            t-on-click="closeAIAssistantBox"
+                            title="Hide AI entry box">
+                        <i class="fa fa-times"/>
+                    </button>
+                </div>
+
+                <textarea t-ref="aiAssistantInput"
+                          class="tt-form-control tt-ai-assistant-textarea"
+                          rows="3"
+                          placeholder="Type or click Voice Entry to speak... e.g. 'Met with Amit and Dhruvi about API key setup. Agreed to buy the new key. Amit will update the .env by Friday.'"
+                          t-model="aiPolishState.assistantNotes"/>
+
+                <div t-if="aiPolishState.isListening" class="tt-ai-listening-banner">
+                    <span class="tt-ai-mic-dot"/>
+                    <span t-esc="aiPolishState.sttEngine === 'sarvam' ? 'Listening via Sarvam AI (live STT)... speak naturally' : 'Listening (Browser STT)... speak naturally, text streams live above'"/>
+                </div>
+
+                <div class="tt-ai-assistant-actions">
+                    <div class="tt-ai-btn-group">
+                        <button type="button"
+                                class="tt-ai-voice-btn"
+                                t-att-class="{'listening': aiPolishState.isListening}"
+                                t-att-disabled="!!aiPolishState.polishingField"
+                                t-on-click="toggleVoiceSTT"
+                                title="Start or stop voice dictation (Speech-to-Text)">
+                            <i class="fa" t-att-class="aiPolishState.isListening ? 'fa-stop-circle' : 'fa-microphone'"/>
+                            <span t-esc="aiPolishState.isListening ? 'Stop Mic' : 'Voice (STT)'"/>
+                        </button>
+                        <button t-if="(aiPolishState.assistantNotes || '').trim()"
+                                type="button"
+                                class="tt-ai-undo-btn"
+                                t-att-disabled="!!aiPolishState.polishingField"
+                                t-on-click="clearAIAssistantNotes">
+                            Clear
+                        </button>
+                    </div>
+
+                    <button type="button"
+                            class="tt-ai-smart-fill-btn"
+                            t-att-disabled="!!aiPolishState.polishingField || (!(aiPolishState.assistantNotes || '').trim() &amp;&amp; !(aiPolishState.interimTranscript || '').trim())"
+                            t-on-click="smartFillMOMWithAI"
+                            title="Use AI to professionally write and logically fill MOM fields">
+                        <i class="fa" t-att-class="aiPolishState.polishingField === 'smart_fill' ? 'fa-spinner fa-spin' : 'fa-magic'"/>
+                        <span t-esc="aiPolishState.polishingField === 'smart_fill' ? 'Filling Fields...' : 'Fill Fields with AI'"/>
+                    </button>
+                </div>
+            </t>
+        </div>
+    </t>
+
+</templates>
