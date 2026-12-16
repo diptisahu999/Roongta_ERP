@@ -1,6 +1,6 @@
 from odoo import models, api, fields
 from markupsafe import Markup
-from datetime import date
+from datetime import timedelta
 import logging
 
 _logger = logging.getLogger(__name__)
@@ -77,3 +77,49 @@ class CustomOverdueNotify(models.AbstractModel):
                 )
 
         _logger.info('[OverdueNotify] Done. Notified %d user(s).', len(user_task_map))
+
+    @api.model
+    def _next_utc_datetime(self, hour, minute):
+        """Return the next UTC datetime at the given hour and minute."""
+        now_utc = fields.Datetime.now()
+        candidate = now_utc.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate <= now_utc:
+            candidate += timedelta(days=1)
+        return candidate
+
+    @api.model
+    def _sync_overdue_cron_schedules(self):
+        """Align morning (10:00 AM IST) and afternoon (4:00 PM IST) cron schedules on install/upgrade."""
+        morning_cron = self.env.ref(
+            'custom_overdue_notify.ir_cron_overdue_task_notify',
+            raise_if_not_found=False,
+        )
+        if morning_cron:
+            vals = {}
+            if morning_cron.name == 'Overdue Task Web Notifier':
+                vals['name'] = 'Overdue Task Web Notifier (10:00 AM IST)'
+            if (
+                not morning_cron.nextcall
+                or morning_cron.nextcall.year <= 2024
+                or (morning_cron.nextcall.hour == 5 and morning_cron.nextcall.minute == 0)
+            ):
+                vals['nextcall'] = self._next_utc_datetime(4, 30)
+            if vals:
+                morning_cron.sudo().write(vals)
+
+        evening_cron = self.env.ref(
+            'custom_overdue_notify.ir_cron_overdue_task_notify_evening',
+            raise_if_not_found=False,
+        )
+        if evening_cron:
+            vals = {}
+            if evening_cron.name == 'Overdue Task Web Notifier (6:00 PM IST)':
+                vals['name'] = 'Overdue Task Web Notifier (4:00 PM IST)'
+            if (
+                not evening_cron.nextcall
+                or evening_cron.nextcall.year <= 2024
+                or (evening_cron.nextcall.hour == 12 and evening_cron.nextcall.minute == 30)
+            ):
+                vals['nextcall'] = self._next_utc_datetime(10, 30)
+            if vals:
+                evening_cron.sudo().write(vals)
