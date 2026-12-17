@@ -18,20 +18,30 @@ Task Stages:
     POST   /api/task_stages               - Create a new stage
     POST   /api/multiple_task_stages      - Bulk create multiple stages
     PUT    /api/task_stages/<stage_id>    - Update a stage
+    PUT    /api/task_stages/move_task     - Move a task to a stage (by task & project name, brief response)
     DELETE /api/task_stages/<stage_id>    - Delete a stage
 
 Tasks:
-    GET    /api/tasks                     - List all tasks (filter: ?project_id=<id>)
+    GET    /api/tasks                     - List tasks for a project (requires project_id or project_name; optional ?status=...)
+    GET    /api/tasks/status              - Brief task counts & list by project and status
     GET    /api/tasks/<task_id>           - Get a single task by ID
     POST   /api/tasks                     - Create a new task
     PUT    /api/tasks/<task_id>           - Update a task
-    DELETE /api/tasks/<task_id>           - Delete a task
+    DELETE /api/tasks/<task_id>           - Delete a task by ID
+    DELETE /api/tasks?task_name=...       - Delete a task by task_name + project_name (or task_id)
+
+Analytics:
+    GET    /api/analytics/tasks            - Numbers-only pending counts, plus optional department-wise, person-wise, and details
+    GET    /api/analytics/pending_tasks    - Alias for /api/analytics/tasks
+    GET    /api/analytics/user_performance - User on-time performance % and rating note (Admin/Manager: any user; User: self only)
 """
 
+import calendar
+from datetime import date, datetime, time, timedelta
 import json
 import logging
 # pyrefly: ignore [missing-import]
-from odoo import http, SUPERUSER_ID
+from odoo import fields, http, SUPERUSER_ID
 # pyrefly: ignore [missing-import]
 from odoo.http import request, Response
 
@@ -55,9 +65,12 @@ def _success(data):
     return _json_response({'status': 'success', 'data': data})
 
 
-def _error(message, status=400):
+def _error(message, status=400, extra=None):
     _logger.warning("project_api error: %s", message)
-    return _json_response({'status': 'error', 'message': message}, status=status)
+    payload = {'status': 'error', 'message': message}
+    if extra:
+        payload.update(extra)
+    return _json_response(payload, status=status)
 
 
 
@@ -288,6 +301,317 @@ def _serialize_user_profile(user):
         'is_project_manager': bool((group_pm and group_pm in user.groups_id) or (group_cpm and group_cpm in user.groups_id)),
         'can_manage_tags': _can_manage_tags(user),
     }
+
+
+def _is_true_flag(val):
+    """Interpret query/JSON boolean flags cleanly."""
+    if isinstance(val, bool):
+        return val
+    return str(val or '').strip().lower() in ('1', 'true', 'yes', 'y')
+
+
+def _is_admin_or_manager(user):
+    """Check if user is System Admin, Project Admin, or Custom Project Manager."""
+    if _is_admin(user):
+        return True
+    group_pm = user.env.ref('project.group_project_manager', raise_if_not_found=False)
+    group_cpm = user.env.ref('custom_project.group_project_manager_custom', raise_if_not_found=False)
+    return bool(
+        (group_pm and group_pm in user.groups_id)
+        or (group_cpm and group_cpm in user.groups_id)
+    )
+
+
+def _get_performance_assessment(perf_pct, total_done):
+    """Return rating label and descriptive note based on on-time completion percentage."""
+    if total_done <= 0:
+        return 'No Data', "No completed tasks found yet to evaluate performance."
+    if perf_pct >= 90.0:
+        return 'Excellent', "Excellent performance (90% and above): consistently completes tasks on time."
+    if perf_pct >= 80.0:
+        return 'Good', "Good performance (80%–89.9%): reliably meets most task deadlines."
+    if perf_pct >= 70.0:
+        return 'Average', "Average performance (70%–79.9%): satisfactory, with room to improve on-time delivery."
+    return 'Poor', "Poor performance (below 70%): too many tasks completed after the deadline; needs improvement."
+
+
+def _resolve_user_by_id_or_name(raw_user_id=None, raw_user_name=''):
+    """Resolve an active internal res.users record by ID or name, returning (user, error_response)."""
+    Users = request.env['res.users'].sudo()
+    if raw_user_id is not None and str(raw_user_id).strip() != '':
+        try:
+            uid_val = int(raw_user_id)
+        except (TypeError, ValueError):
+            return None, _error(f"Invalid user_id/employee_id '{raw_user_id}'. Must be an integer.", status=400)
+        u_rec = Users.browse(uid_val)
+        if not u_rec.exists():
+            return None, _error(f"User with id={uid_val} not found.", status=404)
+        return u_rec, None
+
+    cleaned = str(raw_user_name or '').strip()
+    if not cleaned:
+        return None, _error("Please provide 'user_id' or 'user_name'.", status=400)
+
+    matches = Users.search([('name', '=ilike', cleaned), ('share', '=', False), ('active', '=', True)])
+    if not matches:
+        matches = Users.search([('name', 'ilike', cleaned), ('share', '=', False), ('active', '=', True)])
+
+    if not matches:
+        return None, _error(f"User '{cleaned}' not found.", status=404)
+    if len(matches) > 1:
+        candidates = [{'user_id': u.id, 'name': u.name} for u in matches[:10]]
+        return None, _error(
+            f"Multiple users match '{cleaned}'. Please pass 'user_id' to select one.",
+            status=409,
+            extra={'candidates': candidates},
+        )
+    return matches, None
+
+
+def _parse_iso_date(val):
+    """Convert date, datetime, or YYYY-MM-DD string to a date object."""
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str):
+        try:
+            return datetime.strptime(val[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return None
+    return None
+
+
+def _get_stage_maps():
+    """Fetch stage metadata once per request for fast status classification."""
+    Stage = request.env['project.task.type'].sudo()
+    fields_to_read = ['id', 'name', 'fold']
+    if 'is_closed' in Stage._fields:
+        fields_to_read.append('is_closed')
+    all_stages = Stage.search_read([], fields_to_read)
+    name_map = {s['id']: (s.get('name') or '').strip() for s in all_stages}
+    fold_map = {s['id']: bool(s.get('fold')) for s in all_stages}
+    closed_map = {s['id']: bool(s.get('is_closed')) for s in all_stages}
+    return name_map, fold_map, closed_map
+
+
+def _classify_task_dict(task_dict, stage_name_map, stage_fold_map, stage_closed_map, today_date):
+    """Classify a task dict into status flags matching custome_analytics & custom_dashboard."""
+    st = task_dict.get('state') or ''
+    stage_val = task_dict.get('stage_id')
+    s_id = stage_val[0] if isinstance(stage_val, (list, tuple)) else stage_val
+    st_name = stage_name_map.get(s_id, '').lower() if s_id else ''
+
+    is_cancelled = (st == '1_canceled' or 'cancel' in st_name)
+
+    done_stage_names = {
+        'done', 'completed', 'task completed', 'task complete',
+        'work done', 'pass', "md's approval done", 'complate', 'closed', 'finished',
+    }
+    is_done = False
+    if not is_cancelled:
+        if st == '1_done' or task_dict.get('is_closed') or (s_id and stage_closed_map.get(s_id)):
+            is_done = True
+        elif st_name in done_stage_names:
+            is_done = True
+        elif s_id and stage_fold_map.get(s_id) and not any(
+            w in st_name for w in ('cancel', 'fail', 'hold', 'pending')
+        ):
+            is_done = True
+
+    is_blocked = False
+    if not is_done and not is_cancelled:
+        if st in ('04_waiting_normal', '02_changes_requested', '05_management_discussion'):
+            is_blocked = True
+        elif any(w in st_name for w in ('hold', 'on hold', 'on_hold', 'blocked', 'block')):
+            is_blocked = True
+
+    not_started_names = {
+        'to do', 'to-do', 'new', 'open', 'activities still not started', 'task assigned',
+    }
+    is_not_started = (
+        not is_done
+        and not is_cancelled
+        and not is_blocked
+        and st_name in not_started_names
+        and str(task_dict.get('task_progress', '0') or '0') == '0'
+    )
+    is_in_progress = not is_done and not is_cancelled and not is_blocked and not is_not_started
+    is_pending = not is_done and not is_cancelled
+
+    dd_date = _parse_iso_date(task_dict.get('date_deadline'))
+    is_overdue = bool(is_pending and dd_date and dd_date < today_date)
+    is_due_today = bool(is_pending and dd_date and dd_date == today_date)
+
+    return {
+        'is_pending': is_pending,
+        'is_done': is_done,
+        'is_cancelled': is_cancelled,
+        'is_blocked': is_blocked,
+        'is_not_started': is_not_started,
+        'is_in_progress': is_in_progress,
+        'is_overdue': is_overdue,
+        'is_due_today': is_due_today,
+    }
+
+
+_STATUS_ALIASES = {
+    '': 'all',
+    'all': 'all',
+    'pending': 'pending',
+    'open': 'pending',
+    'incomplete': 'pending',
+    'not_started': 'not_started',
+    'todo': 'not_started',
+    'to_do': 'not_started',
+    'in_progress': 'in_progress',
+    'progress': 'in_progress',
+    'blocked': 'blocked',
+    'hold': 'blocked',
+    'on_hold': 'blocked',
+    'overdue': 'overdue',
+    'due_today': 'due_today',
+    'completed': 'completed',
+    'done': 'completed',
+    'cancelled': 'cancelled',
+    'canceled': 'cancelled',
+}
+
+
+def _normalize_status_filter(raw_status):
+    """Normalize a status query parameter; returns (canonical_key, error_response)."""
+    key = str(raw_status or '').strip().lower().replace('-', '_').replace(' ', '_')
+    if key in _STATUS_ALIASES:
+        return _STATUS_ALIASES[key], None
+    valid = 'all, pending, not_started, in_progress, blocked, overdue, due_today, completed, cancelled'
+    return None, _error(f"Invalid status '{raw_status}'. Valid values: {valid}.", status=400)
+
+
+def _matches_status(status_key, flags):
+    """Return True if task status flags match the requested canonical status."""
+    mapping = {
+        'all': True,
+        'pending': flags['is_pending'],
+        'not_started': flags['is_not_started'],
+        'in_progress': flags['is_in_progress'],
+        'blocked': flags['is_blocked'],
+        'overdue': flags['is_overdue'],
+        'due_today': flags['is_due_today'],
+        'completed': flags['is_done'],
+        'cancelled': flags['is_cancelled'],
+    }
+    return mapping.get(status_key, True)
+
+
+def _resolve_project_by_id_or_name(uid, project_id=None, project_name=''):
+    """Resolve a project.project record by ID or name, returning (project, error_response)."""
+    Project = request.env['project.project'].with_user(uid)
+    if project_id is not None and str(project_id).strip() != '':
+        try:
+            pid = int(project_id)
+        except (TypeError, ValueError):
+            return None, _error(f"Invalid project_id '{project_id}'. Must be an integer.", status=400)
+        project = Project.browse(pid)
+        if not project.exists():
+            return None, _error(f"Project with id={pid} not found.", status=404)
+        return project, None
+
+    cleaned_name = str(project_name or '').strip()
+    if not cleaned_name:
+        return None, _error(
+            "Please provide the project ('project_id' or 'project_name').",
+            status=400,
+        )
+
+    matches = Project.search([('name', '=ilike', cleaned_name), ('active', '=', True)])
+    if not matches:
+        matches = Project.search([('name', 'ilike', cleaned_name), ('active', '=', True)])
+
+    if not matches:
+        return None, _error(f"Project '{cleaned_name}' not found.", status=404)
+    if len(matches) > 1:
+        candidates = [{'id': p.id, 'name': p.name} for p in matches[:10]]
+        return None, _error(
+            f"Multiple projects match '{cleaned_name}'. Please pass 'project_id' to select one.",
+            status=409,
+            extra={'candidates': candidates},
+        )
+    return matches, None
+
+
+def _serialize_task_brief(task):
+    """Return a concise task representation suitable for voice/AI and summary lists."""
+    return {
+        'id': task.id,
+        'name': task.name,
+        'project': task.project_id.name if task.project_id else None,
+        'stage': task.stage_id.name if task.stage_id else None,
+        'state': task.state if hasattr(task, 'state') else None,
+        'priority': task.priority,
+        'date_deadline': task.date_deadline,
+        'assignees': [u.name for u in task.user_ids],
+    }
+
+
+def _compute_date_bounds(date_range, date_from, date_to, today_date):
+    """Resolve (start_date, end_date, error_response) for analytics date filtering."""
+    if date_from and date_to:
+        start_d = _parse_iso_date(date_from)
+        end_d = _parse_iso_date(date_to)
+        if not start_d or not end_d:
+            return None, None, _error("Invalid date_from/date_to format. Use YYYY-MM-DD.", status=400)
+        return start_d, end_d, None
+
+    rng = str(date_range or 'all').strip().lower()
+    if rng == 'today':
+        return today_date, today_date, None
+    if rng == '7d':
+        return today_date - timedelta(days=7), today_date, None
+    if rng == '30d':
+        return today_date - timedelta(days=30), today_date, None
+    if rng == '90d':
+        return today_date - timedelta(days=90), today_date, None
+    if rng == 'this_month':
+        start_d = today_date.replace(day=1)
+        _, last_day = calendar.monthrange(today_date.year, today_date.month)
+        return start_d, today_date.replace(day=last_day), None
+    if rng == 'last_month':
+        first_this = today_date.replace(day=1)
+        end_d = first_this - timedelta(days=1)
+        return end_d.replace(day=1), end_d, None
+    if rng == 'this_year':
+        return today_date.replace(month=1, day=1), today_date.replace(month=12, day=31), None
+    return None, None, None
+
+
+def _accumulate_bucket(bucket, flags):
+    """Increment shared breakdown counters for a classified task."""
+    bucket['total_tasks'] += 1
+    if flags['is_pending']:
+        bucket['pending_tasks'] += 1
+    if flags['is_in_progress']:
+        bucket['in_progress_tasks'] += 1
+    if flags['is_not_started']:
+        bucket['not_started_tasks'] += 1
+    if flags['is_blocked']:
+        bucket['blocked_tasks'] += 1
+    if flags['is_overdue']:
+        bucket['overdue_tasks'] += 1
+    if flags['is_done']:
+        bucket['completed_tasks'] += 1
+
+
+def _finalize_breakdown(stats_iter):
+    """Sort breakdown entries by pending count and compute completion_rate."""
+    entries = sorted(stats_iter, key=lambda item: (item['pending_tasks'], item['total_tasks']), reverse=True)
+    for item in entries:
+        item['completion_rate'] = (
+            round((item['completed_tasks'] / item['total_tasks']) * 100, 1)
+            if item['total_tasks'] > 0 else 0.0
+        )
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -1139,50 +1463,288 @@ class ProjectApiController(http.Controller):
             return _error(str(e), status=500)
 
     # -----------------------------------------------------------------------
+
+    def _move_task_stage_impl(self, kwargs):
+        """Shared handler for moving a task to another stage with a brief response."""
+        uid = _authenticate_api()
+        body = _parse_body()
+        if body is None:
+            return _error("Invalid JSON body.", status=400)
+
+        task_id = body.get('task_id') or kwargs.get('task_id')
+        task_name = str(
+            body.get('task_name') or body.get('name') or kwargs.get('task_name') or kwargs.get('name') or ''
+        ).strip()
+        project_id = body.get('project_id') or kwargs.get('project_id')
+        project_name = str(
+            body.get('project_name') or body.get('project') or kwargs.get('project_name') or kwargs.get('project') or ''
+        ).strip()
+        stage_id = body.get('stage_id') or kwargs.get('stage_id')
+        stage_name = str(
+            body.get('stage_name') or body.get('target_stage') or body.get('stage')
+            or kwargs.get('stage_name') or kwargs.get('target_stage') or kwargs.get('stage') or ''
+        ).strip()
+        current_stage = str(body.get('current_stage') or body.get('from_stage') or kwargs.get('current_stage') or '').strip()
+        assignee_name = str(body.get('assigned_user_name') or body.get('assignee') or kwargs.get('assigned_user_name') or '').strip()
+
+        if not task_id and (not task_name or (not project_id and not project_name)):
+            return _error(
+                "Please provide 'task_name' and the project it belongs to ('project_name' or 'project_id') — or pass 'task_id'.",
+                status=400,
+            )
+
+        if not stage_id and not stage_name:
+            return _error("Please provide the target stage ('stage_name' or 'stage_id').", status=400)
+
+        project = None
+        if project_id or project_name:
+            project, proj_err = _resolve_project_by_id_or_name(uid, project_id=project_id, project_name=project_name)
+            if proj_err:
+                return proj_err
+
+        Task = request.env['project.task'].with_user(uid)
+        if task_id:
+            try:
+                tid = int(task_id)
+            except (TypeError, ValueError):
+                return _error(f"Invalid task_id '{task_id}'. Must be an integer.", status=400)
+            task = Task.browse(tid)
+            if not task.exists():
+                return _error(f"Task with id={tid} not found.", status=404)
+            if project and task.project_id.id != project.id:
+                return _error(
+                    f"Task #{tid} ('{task.name}') belongs to project '{task.project_id.name if task.project_id else 'None'}', not '{project.name}'.",
+                    status=400,
+                )
+        else:
+            extra_filters = [('project_id', '=', project.id), ('active', '=', True)]
+            if current_stage:
+                extra_filters.append(('stage_id.name', 'ilike', current_stage))
+            if assignee_name:
+                extra_filters.append(('user_ids.name', 'ilike', assignee_name))
+
+            tasks = Task.search([('name', '=ilike', task_name)] + extra_filters, order='id desc')
+            if not tasks:
+                tasks = Task.search([('name', 'ilike', task_name)] + extra_filters, order='id desc')
+
+            if not tasks:
+                return _error(f"Task '{task_name}' not found in project '{project.name}'.", status=404)
+
+            if len(tasks) > 1:
+                candidates = [
+                    {
+                        'task_id': t.id,
+                        'task_name': t.name,
+                        'stage': t.stage_id.name if t.stage_id else None,
+                        'assignees': [u.name for u in t.user_ids],
+                        'deadline': str(t.date_deadline) if t.date_deadline else None,
+                    }
+                    for t in tasks[:10]
+                ]
+                return _error(
+                    f"Found {len(tasks)} tasks matching '{task_name}' in '{project.name}'. "
+                    "Pass 'task_id' (or narrow with 'current_stage' / 'assigned_user_name').",
+                    status=409,
+                    extra={'candidates': candidates},
+                )
+            task = tasks
+
+        target_project = task.project_id or project
+        stage_domain = ['|', ('project_ids', '=', False), ('project_ids', 'in', [target_project.id])] if target_project else []
+        all_stages = request.env['project.task.type'].with_user(uid).search(stage_domain, order='sequence asc, id asc')
+
+        if stage_id:
+            try:
+                sid = int(stage_id)
+            except (TypeError, ValueError):
+                return _error(f"Invalid stage_id '{stage_id}'. Must be an integer.", status=400)
+            stage = request.env['project.task.type'].with_user(uid).browse(sid)
+            if not stage.exists():
+                return _error(f"Stage with id={sid} not found.", status=404)
+        else:
+            target_clean = stage_name.lower().replace(' ', '').replace('-', '').replace('_', '')
+            stage = next(
+                (s for s in all_stages if (s.name or '').lower().replace(' ', '').replace('-', '').replace('_', '') == target_clean),
+                None,
+            )
+            if not stage:
+                available = [s.name for s in all_stages]
+                return _error(
+                    f"Stage '{stage_name}' not found. Available stages: {available}",
+                    status=404,
+                    extra={'available_stages': available},
+                )
+
+        previous_stage = task.stage_id.name if task.stage_id else None
+        task.write({'stage_id': stage.id})
+        _logger.info("project_api: Moved task id=%s from '%s' to '%s'", task.id, previous_stage, stage.name)
+
+        return _success({
+            'moved': True,
+            'task_id': task.id,
+            'task_name': task.name,
+            'project_id': target_project.id if target_project else None,
+            'project_name': target_project.name if target_project else None,
+            'previous_stage': previous_stage,
+            'stage_id': stage.id,
+            'stage_name': stage.name,
+        })
+
+    @http.route('/api/task_stages/move_task', type='http', auth='public', methods=['PUT'], csrf=False)
+    def move_task_stage(self, **kwargs):
+        """
+        PUT /api/task_stages/move_task
+        Move a task to a target stage by task name and project name (or task_id).
+        Body (JSON):
+            {
+                "task_name": "Testing",
+                "project_name": "Youtube",
+                "stage_name": "Done"
+            }
+        Returns a brief confirmation payload.
+        """
+        try:
+            return self._move_task_stage_impl(kwargs)
+        except Exception as e:
+            return _error(str(e), status=500)
+
+    # -----------------------------------------------------------------------
     # TASK endpoints
     # -----------------------------------------------------------------------
+
+    def _get_tasks_for_project_impl(self, kwargs, default_brief=False):
+        """Fetch tasks scoped to a project with status filtering and counts."""
+        uid = _authenticate_api()
+
+        project_id = kwargs.get('project_id')
+        project_name = str(kwargs.get('project_name') or kwargs.get('project') or '').strip()
+
+        if not project_id and not project_name:
+            return _error(
+                "Please specify a project first using 'project_id' or 'project_name' "
+                "(e.g. ?project_name=Task Management&status=pending). "
+                "Fetching all tasks across every project is disabled.",
+                status=400,
+            )
+
+        project, proj_err = _resolve_project_by_id_or_name(uid, project_id=project_id, project_name=project_name)
+        if proj_err:
+            return proj_err
+
+        status_key, status_err = _normalize_status_filter(kwargs.get('status'))
+        if status_err:
+            return status_err
+
+        domain = [('active', '=', True), ('project_id', '=', project.id)]
+        name_filter = str(kwargs.get('name') or '').strip()
+        if name_filter:
+            domain.append(('name', 'ilike', name_filter))
+
+        Task = request.env['project.task'].with_user(uid)
+        read_fields = ['id', 'stage_id', 'state', 'date_deadline']
+        if 'is_closed' in Task._fields:
+            read_fields.append('is_closed')
+        if 'task_progress' in Task._fields:
+            read_fields.append('task_progress')
+
+        stage_name_map, stage_fold_map, stage_closed_map = _get_stage_maps()
+        today_date = fields.Date.context_today(Task)
+        task_rows = Task.search_read(domain, read_fields, order='id asc')
+
+        summary = {
+            'total_tasks': 0,
+            'pending': 0,
+            'not_started': 0,
+            'in_progress': 0,
+            'blocked': 0,
+            'overdue': 0,
+            'due_today': 0,
+            'completed': 0,
+            'cancelled': 0,
+        }
+        matched_ids = []
+
+        for row in task_rows:
+            flags = _classify_task_dict(row, stage_name_map, stage_fold_map, stage_closed_map, today_date)
+            summary['total_tasks'] += 1
+            if flags['is_pending']:
+                summary['pending'] += 1
+            if flags['is_not_started']:
+                summary['not_started'] += 1
+            if flags['is_in_progress']:
+                summary['in_progress'] += 1
+            if flags['is_blocked']:
+                summary['blocked'] += 1
+            if flags['is_overdue']:
+                summary['overdue'] += 1
+            if flags['is_due_today']:
+                summary['due_today'] += 1
+            if flags['is_done']:
+                summary['completed'] += 1
+            if flags['is_cancelled']:
+                summary['cancelled'] += 1
+
+            if _matches_status(status_key, flags):
+                matched_ids.append(row['id'])
+
+        count_only = _is_true_flag(kwargs.get('count_only')) or _is_true_flag(kwargs.get('summary_only'))
+        if count_only:
+            return _success({
+                'project': {'id': project.id, 'name': project.name},
+                'status_filter': status_key,
+                'matched_count': len(matched_ids),
+                'summary': summary,
+            })
+
+        try:
+            limit = max(1, min(int(kwargs.get('limit', 50)), 200))
+            offset = max(0, int(kwargs.get('offset', 0)))
+        except (TypeError, ValueError):
+            return _error("'limit' and 'offset' must be integers.", status=400)
+
+        page_ids = matched_ids[offset:offset + limit]
+        tasks = Task.browse(page_ids) if page_ids else Task.browse()
+        use_brief = _is_true_flag(kwargs.get('brief')) if 'brief' in kwargs else default_brief
+        serializer = _serialize_task_brief if use_brief else _serialize_task
+
+        return _success({
+            'project': {'id': project.id, 'name': project.name},
+            'status_filter': status_key,
+            'total': len(matched_ids),
+            'limit': limit,
+            'offset': offset,
+            'summary': summary,
+            'tasks': [serializer(t) for t in tasks],
+        })
 
     @http.route('/api/tasks', type='http', auth='public', methods=['GET'], csrf=False)
     def get_tasks(self, **kwargs):
         """
         GET /api/tasks
-        Optional query params:
-            ?project_id=<int>  - filter tasks by project
-            ?project_name=<str>- filter tasks by project name (ilike)
-            ?name=<str>        - filter by task name (ilike)
-            ?limit=<int>       - max records (default 100)
-            ?offset=<int>      - pagination offset (default 0)
+        Requires project_id or project_name (to prevent returning 9k+ tasks).
+        Query params:
+            ?project_id=<int>   (required unless project_name is given)
+            ?project_name=<str> (required unless project_id is given)
+            ?status=<str>       - all|pending|not_started|in_progress|blocked|overdue|due_today|completed|cancelled
+            ?name=<str>         - filter by task name (ilike)
+            ?count_only=1       - return counts/summary without task list
+            ?brief=1            - return compact task objects
+            ?limit=<int>        - max records (default 50, max 200)
+            ?offset=<int>       - pagination offset (default 0)
         """
         try:
-            uid = _authenticate_api()
-            domain = [('active', '=', True)]
+            return self._get_tasks_for_project_impl(kwargs, default_brief=False)
+        except Exception as e:
+            return _error(str(e), status=500)
 
-            project_id = kwargs.get('project_id')
-            if project_id:
-                domain.append(('project_id', '=', int(project_id)))
-
-            project_name = kwargs.get('project_name')
-            if project_name:
-                domain.append(('project_id.name', 'ilike', project_name))
-
-            name_filter = kwargs.get('name')
-            if name_filter:
-                domain.append(('name', 'ilike', name_filter))
-
-            limit = int(kwargs.get('limit', 100))
-            offset = int(kwargs.get('offset', 0))
-
-            tasks = request.env['project.task'].with_user(uid).search(
-                domain, limit=limit, offset=offset, order='id asc'
-            )
-            total = request.env['project.task'].with_user(uid).search_count(domain)
-
-            return _success({
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-                'tasks': [_serialize_task(t) for t in tasks],
-            })
+    @http.route('/api/tasks/status', type='http', auth='public', methods=['GET'], csrf=False)
+    def get_tasks_by_status(self, **kwargs):
+        """
+        GET /api/tasks/status
+        Same filters as GET /api/tasks, defaulting to brief task payloads for voice/AI use.
+        """
+        try:
+            return self._get_tasks_for_project_impl(kwargs, default_brief=True)
         except Exception as e:
             return _error(str(e), status=500)
 
@@ -1477,31 +2039,126 @@ class ProjectApiController(http.Controller):
 
     # -----------------------------------------------------------------------
 
-    @http.route('/api/tasks/<int:task_id>', type='http', auth='public', methods=['DELETE'], csrf=False)
-    def delete_task(self, task_id, **kwargs):
+    @http.route(['/api/tasks/<int:task_id>', '/api/tasks'], type='http', auth='public', methods=['DELETE'], csrf=False)
+    def delete_task(self, task_id=None, **kwargs):
         """
         DELETE /api/tasks/<task_id>
-        Permanently deletes the task.
+        DELETE /api/tasks?task_id=<id>
+        DELETE /api/tasks?task_name=<str>&project_name=<str>[&force=1]
+        Permanently deletes task(s) by ID or by task name + project (accepts query params or JSON body).
         """
         try:
             uid = _authenticate_api()
-            task = request.env['project.task'].with_user(uid).browse(task_id)
-            if not task.exists():
-                return _error(f"Task with id={task_id} not found.", status=404)
+            body = _parse_body()
+            if body is None:
+                return _error("Invalid JSON body.", status=400)
 
-            task_name = task.name
+            Task = request.env['project.task'].with_user(uid)
 
-            # Force delete timesheets associated with this task to avoid UserError
-            if 'task_id' in request.env['account.analytic.line']._fields:
-                timesheets = request.env['account.analytic.line'].with_user(uid).search([
-                    ('task_id', '=', task.id)
-                ])
-                if timesheets:
-                    timesheets.unlink()
+            raw_id = task_id if task_id is not None else (
+                kwargs.get('task_id') or kwargs.get('id') or body.get('task_id') or body.get('id')
+            )
+            task_name = str(
+                kwargs.get('task_name') or kwargs.get('name') or body.get('task_name') or body.get('name') or ''
+            ).strip()
+            project_id = kwargs.get('project_id') or body.get('project_id')
+            project_name = str(
+                kwargs.get('project_name') or kwargs.get('project') or body.get('project_name') or body.get('project') or ''
+            ).strip()
+            current_stage = str(
+                kwargs.get('current_stage') or kwargs.get('stage_name') or body.get('current_stage') or ''
+            ).strip()
+            assignee_name = str(
+                kwargs.get('assigned_user_name') or kwargs.get('assignee') or body.get('assigned_user_name') or ''
+            ).strip()
 
-            task.unlink()
-            _logger.info("project_api: Deleted task id=%s name=%s", task_id, task_name)
-            return _success({'deleted': True, 'id': task_id, 'name': task_name})
+            if raw_id is not None and str(raw_id).strip() != '':
+                try:
+                    tid = int(raw_id)
+                except (TypeError, ValueError):
+                    return _error(f"Invalid task_id '{raw_id}'. Must be an integer.", status=400)
+
+                task = Task.browse(tid)
+                if not task.exists():
+                    return _error(f"Task with id={tid} not found.", status=404)
+                tasks = task
+            elif task_name:
+                if not project_id and not project_name:
+                    return _error(
+                        "Please provide the project it belongs to ('project_name' or 'project_id') along with 'task_name' — or pass 'task_id'.",
+                        status=400,
+                    )
+
+                project, proj_err = _resolve_project_by_id_or_name(
+                    uid, project_id=project_id, project_name=project_name
+                )
+                if proj_err:
+                    return proj_err
+
+                domain = [
+                    ('name', '=ilike', task_name),
+                    ('project_id', '=', project.id),
+                    ('active', '=', True),
+                ]
+                if current_stage:
+                    domain.append(('stage_id.name', 'ilike', current_stage))
+                if assignee_name:
+                    domain.append(('user_ids.name', 'ilike', assignee_name))
+
+                tasks = Task.search(domain, order='id desc')
+                if not tasks:
+                    return _error(f"No task named '{task_name}' found in project '{project.name}'.", status=404)
+
+                force = _is_true_flag(kwargs.get('force') if 'force' in kwargs else body.get('force'))
+                if len(tasks) > 1 and not force:
+                    candidates = [
+                        {
+                            'task_id': t.id,
+                            'task_name': t.name,
+                            'stage': t.stage_id.name if t.stage_id else None,
+                            'assignees': [u.name for u in t.user_ids],
+                            'deadline': str(t.date_deadline) if t.date_deadline else None,
+                        }
+                        for t in tasks[:10]
+                    ]
+                    return _error(
+                        f"Found {len(tasks)} tasks named '{task_name}' in '{project.name}'. "
+                        "Pass 'task_id' (or narrow with 'current_stage' / 'assigned_user_name', or pass 'force=1' to delete all matches).",
+                        status=409,
+                        extra={'candidates': candidates},
+                    )
+            else:
+                return _error(
+                    "Please provide 'task_id' or both 'task_name' and 'project_name' ('project_id').",
+                    status=400,
+                )
+
+            deleted_items = []
+            for task in tasks:
+                tid = task.id
+                tname = task.name
+                pname = task.project_id.name if task.project_id else None
+
+                # Force delete timesheets associated with this task to avoid UserError
+                if 'task_id' in request.env['account.analytic.line']._fields:
+                    timesheets = request.env['account.analytic.line'].with_user(uid).search([
+                        ('task_id', '=', tid)
+                    ])
+                    if timesheets:
+                        timesheets.unlink()
+
+                task.unlink()
+                _logger.info("project_api: Deleted task id=%s name=%s", tid, tname)
+                deleted_items.append({'id': tid, 'name': tname, 'project_name': pname})
+
+            if len(deleted_items) == 1:
+                return _success({'deleted': True, **deleted_items[0]})
+
+            return _success({
+                'deleted': True,
+                'count': len(deleted_items),
+                'deleted_tasks': deleted_items,
+            })
 
         except Exception as e:
             return _error(str(e), status=500)
@@ -1916,59 +2573,587 @@ class ProjectApiController(http.Controller):
     def move_ai_task(self, **kwargs):
         """
         PUT /api/ai/move_task
-        Body (JSON):
-            {
-                "project_name": "Youtube",
-                "task_name": "Testing",
-                "stage_name": "Done"
-            }
+        Delegates to the same brief stage-move logic as PUT /api/task_stages/move_task.
+        """
+        try:
+            return self._move_task_stage_impl(kwargs)
+        except Exception as e:
+            return _error(str(e), status=500)
+
+    # -----------------------------------------------------------------------
+    # ANALYTICS endpoints
+    # -----------------------------------------------------------------------
+
+    @http.route(['/api/analytics/tasks', '/api/analytics/pending_tasks'], type='http', auth='public', methods=['GET'], csrf=False)
+    def get_analytics_tasks(self, **kwargs):
+        """
+        GET /api/analytics/tasks
+        Analytics endpoint (scoped by the authenticated user's Odoo task permissions).
+        - Default (no group_by / include_details): returns ONLY numbers.
+        - ?group_by=department (or department_wise=1): adds department-wise breakdown.
+        - ?group_by=person (or person_wise=1): adds person-wise breakdown.
+        - ?group_by=both: adds both department-wise and person-wise breakdowns.
+        - ?include_details=1 (or details=1): adds paginated task details (default status=pending).
+        Optional filters:
+            ?status=pending|not_started|in_progress|blocked|overdue|due_today|completed|cancelled|all
+            ?date_range=all|today|7d|30d|90d|this_month|last_month|this_year
+            ?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD
+            ?department_id=<int> / ?department_name=<str>
+            ?employee_id=<int> / ?user_id=<int> / ?employee_name=<str> / ?user_name=<str>
+            ?project_id=<int> / ?project_name=<str>
+            ?limit=<int> (default 50, max 200), ?offset=<int> (default 0)
         """
         try:
             uid = _authenticate_api()
-            body = _parse_body()
-            if not body:
-                return _error("Invalid JSON body.")
 
-            project_name = body.get('project_name', '').strip()
-            task_name = body.get('task_name', '').strip()
-            stage_name = body.get('stage_name', '').strip()
+            group_by = str(kwargs.get('group_by') or 'none').strip().lower()
+            if group_by not in ('none', 'department', 'person', 'employee', 'assignee', 'user', 'both', 'all'):
+                return _error(
+                    f"Invalid group_by '{group_by}'. Use: none, department, person, or both.",
+                    status=400,
+                )
 
-            if not all([project_name, task_name, stage_name]):
-                return _error("project_name, task_name, and stage_name are required.", status=400)
+            want_dept = group_by in ('department', 'both', 'all') or _is_true_flag(kwargs.get('department_wise'))
+            want_person = group_by in ('person', 'employee', 'assignee', 'user', 'both', 'all') or _is_true_flag(kwargs.get('person_wise'))
+            include_details = _is_true_flag(kwargs.get('include_details')) or _is_true_flag(kwargs.get('details'))
 
-            # Find Project
-            project = request.env['project.project'].with_user(uid).search([('name', '=ilike', project_name)], limit=1)
-            if not project:
-                return _error(f"Project '{project_name}' not found.", status=404)
+            raw_status = kwargs.get('status') if kwargs.get('status') is not None else ('pending' if include_details else 'all')
+            status_key, status_err = _normalize_status_filter(raw_status)
+            if status_err:
+                return status_err
 
-            # Find Task
-            task = request.env['project.task'].with_user(uid).search([
-                ('name', '=ilike', task_name),
-                ('project_id', '=', project.id)
-            ], limit=1)
-            if not task:
-                return _error(f"Task '{task_name}' not found in project '{project.name}'.", status=404)
+            Task = request.env['project.task'].with_user(uid)
+            today_date = fields.Date.context_today(Task)
 
-            # Find Stage
-            # Fetch all stages available for this project
-            all_stages = request.env['project.task.type'].with_user(uid).search([
-                '|', ('project_ids', '=', False), ('project_ids', 'in', [project.id])
-            ])
-            
-            # Fuzzy match the stage name (ignore spaces and case)
-            target_clean = stage_name.lower().replace(" ", "")
-            stage = next((s for s in all_stages if s.name.lower().replace(" ", "") == target_clean), None)
-            
-            if not stage:
-                available = [s.name for s in all_stages]
-                return _error(f"Stage '{stage_name}' not found. Available stages: {available}", status=404)
+            start_date, end_date, date_err = _compute_date_bounds(
+                kwargs.get('date_range', 'all'),
+                kwargs.get('date_from'),
+                kwargs.get('date_to'),
+                today_date,
+            )
+            if date_err:
+                return date_err
 
-            # Update Task Stage
-            task.write({'stage_id': stage.id})
-            
+            domain = [('active', '=', True)]
+            applied_filters = {
+                'date_range': kwargs.get('date_range', 'all'),
+                'date_from': start_date.strftime('%Y-%m-%d') if start_date else None,
+                'date_to': end_date.strftime('%Y-%m-%d') if end_date else None,
+                'department': None,
+                'employee': None,
+                'project': None,
+            }
+
+            if start_date:
+                domain.append(('create_date', '>=', datetime.combine(start_date, time.min)))
+            if end_date:
+                domain.append(('create_date', '<=', datetime.combine(end_date, time.max)))
+
+            # Department filter
+            dept_id = kwargs.get('department_id')
+            dept_name = str(kwargs.get('department_name') or '').strip()
+            if dept_id:
+                try:
+                    did = int(dept_id)
+                except (TypeError, ValueError):
+                    return _error(f"Invalid department_id '{dept_id}'.", status=400)
+                dept_rec = request.env['hr.department'].sudo().browse(did)
+                if not dept_rec.exists():
+                    return _error(f"Department with id={did} not found.", status=404)
+                domain += ['|', ('department_id', '=', did), ('project_id.department_id', '=', did)]
+                applied_filters['department'] = {'id': dept_rec.id, 'name': dept_rec.name}
+            elif dept_name:
+                dept_rec = request.env['hr.department'].sudo().search([('name', '=ilike', dept_name)], limit=1)
+                if not dept_rec:
+                    dept_rec = request.env['hr.department'].sudo().search([('name', 'ilike', dept_name)], limit=1)
+                if not dept_rec:
+                    return _error(f"Department '{dept_name}' not found.", status=404)
+                domain += ['|', ('department_id', '=', dept_rec.id), ('project_id.department_id', '=', dept_rec.id)]
+                applied_filters['department'] = {'id': dept_rec.id, 'name': dept_rec.name}
+
+            # Employee / Person filter
+            emp_uid = None
+            raw_emp_id = kwargs.get('employee_id') or kwargs.get('user_id')
+            raw_emp_name = str(kwargs.get('employee_name') or kwargs.get('user_name') or '').strip()
+            if raw_emp_id:
+                try:
+                    emp_uid = int(raw_emp_id)
+                except (TypeError, ValueError):
+                    return _error(f"Invalid employee_id/user_id '{raw_emp_id}'.", status=400)
+                emp_user = request.env['res.users'].sudo().browse(emp_uid)
+                if not emp_user.exists():
+                    return _error(f"User with id={emp_uid} not found.", status=404)
+                domain.append(('user_ids', 'in', [emp_uid]))
+                applied_filters['employee'] = {'id': emp_user.id, 'name': emp_user.name}
+            elif raw_emp_name:
+                emp_user = request.env['res.users'].sudo().search([('name', '=ilike', raw_emp_name), ('share', '=', False)], limit=1)
+                if not emp_user:
+                    emp_user = request.env['res.users'].sudo().search([('name', 'ilike', raw_emp_name), ('share', '=', False)], limit=1)
+                if not emp_user:
+                    return _error(f"User '{raw_emp_name}' not found.", status=404)
+                emp_uid = emp_user.id
+                domain.append(('user_ids', 'in', [emp_uid]))
+                applied_filters['employee'] = {'id': emp_user.id, 'name': emp_user.name}
+
+            # Project filter
+            proj_id = kwargs.get('project_id')
+            proj_name = str(kwargs.get('project_name') or '').strip()
+            if proj_id or proj_name:
+                proj_rec, proj_err = _resolve_project_by_id_or_name(uid, project_id=proj_id, project_name=proj_name)
+                if proj_err:
+                    return proj_err
+                domain.append(('project_id', '=', proj_rec.id))
+                applied_filters['project'] = {'id': proj_rec.id, 'name': proj_rec.name}
+
+            # Read only the fields required for the requested mode
+            read_fields = ['id', 'stage_id', 'state', 'date_deadline']
+            if 'is_closed' in Task._fields:
+                read_fields.append('is_closed')
+            if 'task_progress' in Task._fields:
+                read_fields.append('task_progress')
+            if want_dept or include_details:
+                for opt_f in ('department_id', 'project_id', 'user_ids'):
+                    if opt_f in Task._fields and opt_f not in read_fields:
+                        read_fields.append(opt_f)
+            if want_person and 'user_ids' in Task._fields and 'user_ids' not in read_fields:
+                read_fields.append('user_ids')
+            if include_details:
+                for opt_f in ('name', 'priority'):
+                    if opt_f in Task._fields and opt_f not in read_fields:
+                        read_fields.append(opt_f)
+
+            stage_name_map, stage_fold_map, stage_closed_map = _get_stage_maps()
+            task_rows = Task.search_read(domain, read_fields, order='date_deadline asc, id desc')
+
+            # Reference maps only loaded if breakdowns or details are requested
+            user_dept_map = {}
+            proj_dept_map = {}
+            user_name_map = {}
+            if want_dept or want_person or include_details:
+                if 'hr.employee' in request.env:
+                    for emp in request.env['hr.employee'].sudo().search_read(
+                        [('user_id', '!=', False), ('department_id', '!=', False)],
+                        ['user_id', 'department_id'],
+                    ):
+                        user_dept_map[emp['user_id'][0]] = emp['department_id']
+                for u_rec in request.env['res.users'].sudo().search_read(
+                    [('share', '=', False), ('id', '!=', 1), ('active', '=', True)],
+                    ['id', 'name', 'department_id'] if 'department_id' in request.env['res.users']._fields else ['id', 'name'],
+                ):
+                    user_name_map[u_rec['id']] = u_rec['name']
+                    if u_rec['id'] not in user_dept_map and u_rec.get('department_id'):
+                        user_dept_map[u_rec['id']] = u_rec['department_id']
+            if want_dept or include_details:
+                if 'department_id' in request.env['project.project']._fields:
+                    for pr in request.env['project.project'].sudo().search_read(
+                        [('department_id', '!=', False)],
+                        ['id', 'department_id'],
+                    ):
+                        proj_dept_map[pr['id']] = pr['department_id']
+
+            numbers = {
+                'total_tasks': 0,
+                'total_pending_tasks': 0,
+                'in_progress_tasks': 0,
+                'not_started_tasks': 0,
+                'blocked_tasks': 0,
+                'overdue_tasks': 0,
+                'due_today_tasks': 0,
+                'completed_tasks': 0,
+                'cancelled_tasks': 0,
+                'completion_rate': 0.0,
+            }
+            dept_stats = {}
+            person_stats = {}
+            unassigned_pending = 0
+            detail_rows = []
+
+            for t in task_rows:
+                flags = _classify_task_dict(t, stage_name_map, stage_fold_map, stage_closed_map, today_date)
+
+                numbers['total_tasks'] += 1
+                if flags['is_pending']:
+                    numbers['total_pending_tasks'] += 1
+                if flags['is_in_progress']:
+                    numbers['in_progress_tasks'] += 1
+                if flags['is_not_started']:
+                    numbers['not_started_tasks'] += 1
+                if flags['is_blocked']:
+                    numbers['blocked_tasks'] += 1
+                if flags['is_overdue']:
+                    numbers['overdue_tasks'] += 1
+                if flags['is_due_today']:
+                    numbers['due_today_tasks'] += 1
+                if flags['is_done']:
+                    numbers['completed_tasks'] += 1
+                if flags['is_cancelled']:
+                    numbers['cancelled_tasks'] += 1
+
+                resolved_dept_id = 0
+                resolved_dept_name = 'General'
+                if want_dept or include_details:
+                    d_val = t.get('department_id')
+                    p_val = t.get('project_id')
+                    if d_val and isinstance(d_val, (list, tuple)):
+                        resolved_dept_id, resolved_dept_name = d_val[0], d_val[1]
+                    elif p_val and isinstance(p_val, (list, tuple)) and p_val[0] in proj_dept_map:
+                        resolved_dept_id, resolved_dept_name = proj_dept_map[p_val[0]]
+                    elif t.get('user_ids'):
+                        for uid_item in t['user_ids']:
+                            if uid_item in user_dept_map:
+                                resolved_dept_id, resolved_dept_name = user_dept_map[uid_item]
+                                break
+
+                if want_dept:
+                    d_bucket = dept_stats.setdefault(resolved_dept_name, {
+                        'department_id': resolved_dept_id,
+                        'department_name': resolved_dept_name,
+                        'total_tasks': 0,
+                        'pending_tasks': 0,
+                        'in_progress_tasks': 0,
+                        'not_started_tasks': 0,
+                        'blocked_tasks': 0,
+                        'overdue_tasks': 0,
+                        'completed_tasks': 0,
+                    })
+                    _accumulate_bucket(d_bucket, flags)
+
+                if want_person:
+                    u_ids = [u for u in (t.get('user_ids') or []) if u != 1]
+                    if not u_ids:
+                        if flags['is_pending']:
+                            unassigned_pending += 1
+                    else:
+                        for u_id in u_ids:
+                            if emp_uid and u_id != emp_uid:
+                                continue
+                            u_name = user_name_map.get(u_id)
+                            if not u_name:
+                                continue
+                            u_dept = user_dept_map.get(u_id)
+                            p_bucket = person_stats.setdefault(u_id, {
+                                'user_id': u_id,
+                                'name': u_name,
+                                'department_name': u_dept[1] if u_dept else 'General',
+                                'total_tasks': 0,
+                                'pending_tasks': 0,
+                                'in_progress_tasks': 0,
+                                'not_started_tasks': 0,
+                                'blocked_tasks': 0,
+                                'overdue_tasks': 0,
+                                'completed_tasks': 0,
+                            })
+                            _accumulate_bucket(p_bucket, flags)
+
+                if include_details and _matches_status(status_key, flags):
+                    stage_val = t.get('stage_id')
+                    proj_val = t.get('project_id')
+                    detail_rows.append({
+                        'id': t['id'],
+                        'name': t.get('name') or '',
+                        'project': proj_val[1] if isinstance(proj_val, (list, tuple)) else None,
+                        'department': resolved_dept_name,
+                        'assignees': [user_name_map.get(u, f'User#{u}') for u in (t.get('user_ids') or [])],
+                        'stage': stage_val[1] if isinstance(stage_val, (list, tuple)) else None,
+                        'state': t.get('state'),
+                        'priority': t.get('priority'),
+                        'date_deadline': str(t['date_deadline']) if t.get('date_deadline') else None,
+                        'is_overdue': flags['is_overdue'],
+                        'is_blocked': flags['is_blocked'],
+                    })
+
+            if numbers['total_tasks'] > 0:
+                numbers['completion_rate'] = round((numbers['completed_tasks'] / numbers['total_tasks']) * 100, 1)
+
+            mode_parts = []
+            if want_dept:
+                mode_parts.append('department_wise')
+            if want_person:
+                mode_parts.append('person_wise')
+            if include_details:
+                mode_parts.append('details')
+            mode_name = '+'.join(mode_parts) if mode_parts else 'numbers_only'
+
+            response_data = {
+                'mode': mode_name,
+                'filters': applied_filters,
+                'numbers': numbers,
+            }
+
+            if want_dept:
+                response_data['department_wise'] = _finalize_breakdown(dept_stats.values())
+
+            if want_person:
+                response_data['person_wise'] = _finalize_breakdown(person_stats.values())
+                response_data['unassigned_pending_tasks'] = unassigned_pending
+
+            if include_details:
+                try:
+                    limit = max(1, min(int(kwargs.get('limit', 50)), 200))
+                    offset = max(0, int(kwargs.get('offset', 0)))
+                except (TypeError, ValueError):
+                    return _error("'limit' and 'offset' must be integers.", status=400)
+                response_data['details'] = {
+                    'status_filter': status_key,
+                    'total_matching': len(detail_rows),
+                    'limit': limit,
+                    'offset': offset,
+                    'tasks': detail_rows[offset:offset + limit],
+                }
+
+            return _success(response_data)
+
+        except Exception as e:
+            return _error(str(e), status=500)
+
+    # -----------------------------------------------------------------------
+
+    @http.route(['/api/analytics/user_performance', '/api/analytics/performance'], type='http', auth='public', methods=['GET'], csrf=False)
+    def get_user_performance(self, **kwargs):
+        """
+        GET /api/analytics/user_performance
+        Returns user task performance (on-time completion percentage + rating note).
+        Access rules:
+            - Administrators and Managers can view any user's performance (?user_id / ?user_name),
+              filter by department (?department_id / ?department_name), or list all users.
+            - Regular users can ONLY view their own performance (403 if requesting another user,
+              a department, or all users).
+        Optional filters:
+            ?user_id=<int> / ?employee_id=<int>
+            ?user_name=<str> / ?employee_name=<str> / ?name=<str>
+            ?department_id=<int> / ?department_name=<str>   (Admin/Manager only)
+            ?project_id=<int> / ?project_name=<str>
+            ?date_range=all|today|7d|30d|90d|this_month|last_month|this_year
+            ?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD
+            ?self=1                                         (get own performance even as Admin/Manager)
+        """
+        try:
+            uid = _authenticate_api()
+            curr_user = request.env['res.users'].sudo().browse(uid)
+            is_admin_or_mgr = _is_admin_or_manager(curr_user)
+
+            raw_user_id = kwargs.get('user_id') or kwargs.get('employee_id')
+            raw_user_name = str(
+                kwargs.get('user_name') or kwargs.get('employee_name') or kwargs.get('name') or ''
+            ).strip()
+            dept_id = kwargs.get('department_id')
+            dept_name = str(kwargs.get('department_name') or '').strip()
+            want_all = _is_true_flag(kwargs.get('all'))
+            want_self = _is_true_flag(kwargs.get('self')) or _is_true_flag(kwargs.get('my'))
+
+            if not is_admin_or_mgr:
+                if want_all or dept_id or dept_name:
+                    return _error(
+                        "Access Denied: Regular users can only view their own performance. "
+                        "Only Administrators and Managers can view department or team performance.",
+                        status=403,
+                    )
+                if raw_user_id and str(raw_user_id).strip() != str(uid):
+                    return _error(
+                        "Access Denied: You can only check your own performance. "
+                        "Only Administrators and Managers can view another user's performance.",
+                        status=403,
+                    )
+                if raw_user_name:
+                    curr_name = (curr_user.name or '').strip().lower()
+                    if raw_user_name.lower() != curr_name and raw_user_name.lower() not in curr_name:
+                        return _error(
+                            "Access Denied: You can only check your own performance. "
+                            "Only Administrators and Managers can view another user's performance.",
+                            status=403,
+                        )
+                target_users = curr_user
+                single_user_mode = True
+            else:
+                if want_self and not raw_user_id and not raw_user_name:
+                    target_users = curr_user
+                    single_user_mode = True
+                elif raw_user_id or raw_user_name:
+                    target_user, user_err = _resolve_user_by_id_or_name(
+                        raw_user_id=raw_user_id,
+                        raw_user_name=raw_user_name,
+                    )
+                    if user_err:
+                        return user_err
+                    target_users = target_user
+                    single_user_mode = True
+                else:
+                    single_user_mode = False
+                    user_domain = [('share', '=', False), ('active', '=', True), ('id', '!=', 1)]
+                    dept_rec = None
+                    if dept_id:
+                        try:
+                            did = int(dept_id)
+                        except (TypeError, ValueError):
+                            return _error(f"Invalid department_id '{dept_id}'.", status=400)
+                        dept_rec = request.env['hr.department'].sudo().browse(did)
+                        if not dept_rec.exists():
+                            return _error(f"Department with id={did} not found.", status=404)
+                    elif dept_name:
+                        dept_rec = request.env['hr.department'].sudo().search([('name', '=ilike', dept_name)], limit=1)
+                        if not dept_rec:
+                            dept_rec = request.env['hr.department'].sudo().search([('name', 'ilike', dept_name)], limit=1)
+                        if not dept_rec:
+                            return _error(f"Department '{dept_name}' not found.", status=404)
+
+                    if dept_rec:
+                        dept_uids = set()
+                        if 'department_id' in request.env['res.users']._fields:
+                            dept_uids.update(
+                                request.env['res.users'].sudo().search([
+                                    ('department_id', '=', dept_rec.id),
+                                    ('share', '=', False),
+                                    ('active', '=', True),
+                                ]).ids
+                            )
+                        if 'hr.employee' in request.env:
+                            emp_uids = request.env['hr.employee'].sudo().search([
+                                ('department_id', '=', dept_rec.id),
+                                ('user_id', '!=', False),
+                            ]).mapped('user_id.id')
+                            dept_uids.update(emp_uids)
+                        user_domain.append(('id', 'in', list(dept_uids)))
+
+                    target_users = request.env['res.users'].sudo().search(user_domain, order='name asc')
+
+            Task = request.env['project.task'].sudo()
+            today_date = fields.Date.context_today(Task)
+
+            start_date, end_date, date_err = _compute_date_bounds(
+                kwargs.get('date_range', 'all'),
+                kwargs.get('date_from'),
+                kwargs.get('date_to'),
+                today_date,
+            )
+            if date_err:
+                return date_err
+
+            task_domain = [('active', '=', True), ('user_ids', 'in', target_users.ids or [0])]
+            if start_date:
+                task_domain.append(('create_date', '>=', datetime.combine(start_date, time.min)))
+            if end_date:
+                task_domain.append(('create_date', '<=', datetime.combine(end_date, time.max)))
+
+            applied_project = None
+            proj_id = kwargs.get('project_id')
+            proj_name = str(kwargs.get('project_name') or '').strip()
+            if proj_id or proj_name:
+                proj_rec, proj_err = _resolve_project_by_id_or_name(uid, project_id=proj_id, project_name=proj_name)
+                if proj_err:
+                    return proj_err
+                task_domain.append(('project_id', '=', proj_rec.id))
+                applied_project = {'id': proj_rec.id, 'name': proj_rec.name}
+
+            read_fields = ['id', 'user_ids', 'state', 'stage_id', 'date_deadline', 'date_last_stage_update', 'write_date']
+            if 'is_closed' in Task._fields:
+                read_fields.append('is_closed')
+            if 'task_progress' in Task._fields:
+                read_fields.append('task_progress')
+
+            stage_name_map, stage_fold_map, stage_closed_map = _get_stage_maps()
+            task_rows = Task.search_read(task_domain, read_fields)
+
+            user_dept_map = {}
+            if 'hr.employee' in request.env:
+                for emp in request.env['hr.employee'].sudo().search_read(
+                    [('user_id', 'in', target_users.ids), ('department_id', '!=', False)],
+                    ['user_id', 'department_id'],
+                ):
+                    user_dept_map[emp['user_id'][0]] = emp['department_id'][1]
+            for u in target_users:
+                if u.id not in user_dept_map and hasattr(u, 'department_id') and u.department_id:
+                    user_dept_map[u.id] = u.department_id.name
+
+            stats_map = {
+                u.id: {
+                    'user_id': u.id,
+                    'name': u.name,
+                    'department_name': user_dept_map.get(u.id, 'General'),
+                    'total_assigned_tasks': 0,
+                    'total_tasks_done': 0,
+                    'on_time_tasks': 0,
+                    'late_tasks': 0,
+                    'pending_tasks': 0,
+                    'overdue_tasks': 0,
+                }
+                for u in target_users
+            }
+
+            for t in task_rows:
+                flags = _classify_task_dict(t, stage_name_map, stage_fold_map, stage_closed_map, today_date)
+                is_done_for_perf = (t.get('state') == '1_done')
+                is_on_time = True
+                if is_done_for_perf:
+                    dd_date = _parse_iso_date(t.get('date_deadline'))
+                    comp_dt = t.get('date_last_stage_update') or t.get('write_date')
+                    if comp_dt and dd_date:
+                        comp_date = fields.Date.context_today(Task, comp_dt) if isinstance(comp_dt, datetime) else _parse_iso_date(comp_dt)
+                        if comp_date and comp_date > dd_date:
+                            is_on_time = False
+
+                for u_id in (t.get('user_ids') or []):
+                    bucket = stats_map.get(u_id)
+                    if not bucket:
+                        continue
+                    bucket['total_assigned_tasks'] += 1
+                    if flags['is_pending']:
+                        bucket['pending_tasks'] += 1
+                    if flags['is_overdue']:
+                        bucket['overdue_tasks'] += 1
+                    if is_done_for_perf:
+                        bucket['total_tasks_done'] += 1
+                        if is_on_time:
+                            bucket['on_time_tasks'] += 1
+                        else:
+                            bucket['late_tasks'] += 1
+
+            entries = []
+            for bucket in stats_map.values():
+                if not single_user_mode and bucket['total_assigned_tasks'] == 0 and not _is_true_flag(kwargs.get('include_empty')):
+                    continue
+                done_cnt = bucket['total_tasks_done']
+                perf_pct = round((bucket['on_time_tasks'] / done_cnt) * 100.0, 1) if done_cnt > 0 else 0.0
+                rating, note = _get_performance_assessment(perf_pct, done_cnt)
+                bucket['performance_percentage'] = perf_pct
+                bucket['rating'] = rating
+                bucket['note'] = note
+                entries.append(bucket)
+
+            filters_meta = {
+                'date_range': kwargs.get('date_range', 'all'),
+                'date_from': start_date.strftime('%Y-%m-%d') if start_date else None,
+                'date_to': end_date.strftime('%Y-%m-%d') if end_date else None,
+                'project': applied_project,
+            }
+
+            if single_user_mode:
+                return _success({
+                    'mode': 'single_user',
+                    'filters': filters_meta,
+                    'user_performance': entries[0],
+                })
+
+            sort_order = str(kwargs.get('sort') or 'desc').strip().lower()
+            entries.sort(
+                key=lambda item: (item['total_tasks_done'] > 0, item['performance_percentage'], item['total_tasks_done']),
+                reverse=(sort_order != 'asc'),
+            )
+            evaluated = [e for e in entries if e['total_tasks_done'] > 0]
+            avg_perf = round(sum(e['performance_percentage'] for e in evaluated) / len(evaluated), 1) if evaluated else 0.0
+
             return _success({
-                "message": f"Task '{task.name}' successfully moved to '{stage.name}'.",
-                "task": _serialize_task(task)
+                'mode': 'team_performance',
+                'filters': filters_meta,
+                'total_users': len(entries),
+                'summary': {
+                    'average_performance_percentage': avg_perf,
+                    'excellent_count': sum(1 for e in entries if e['rating'] == 'Excellent'),
+                    'good_count': sum(1 for e in entries if e['rating'] == 'Good'),
+                    'average_count': sum(1 for e in entries if e['rating'] == 'Average'),
+                    'poor_count': sum(1 for e in entries if e['rating'] == 'Poor'),
+                    'no_data_count': sum(1 for e in entries if e['rating'] == 'No Data'),
+                },
+                'users': entries,
             })
 
         except Exception as e:
